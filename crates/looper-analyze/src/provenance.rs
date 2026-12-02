@@ -102,10 +102,8 @@ fn extract_candidate_values(target: &HttpExchange) -> Vec<String> {
                     }
                 }
             }
-            "x-csrf-token" | "x-xsrf-token" | "x-api-key" | "api-key" => {
-                if val.len() >= 4 {
-                    push_unique(&mut out, &mut seen, val.to_string());
-                }
+            "x-csrf-token" | "x-xsrf-token" | "x-api-key" | "api-key" if val.len() >= 4 => {
+                push_unique(&mut out, &mut seen, val.to_string());
             }
             _ => {}
         }

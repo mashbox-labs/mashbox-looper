@@ -510,14 +510,12 @@ pub fn parse_sse_events(body: &[u8]) -> Vec<SseEvent> {
                 "data" => {
                     data_lines.push(value.to_string());
                 }
-                "id" => {
-                    if !value.contains('\0') {
-                        current_id = if value.is_empty() {
-                            None
-                        } else {
-                            Some(value.to_string())
-                        };
-                    }
+                "id" if !value.contains('\0') => {
+                    current_id = if value.is_empty() {
+                        None
+                    } else {
+                        Some(value.to_string())
+                    };
                 }
                 _ => {}
             }
