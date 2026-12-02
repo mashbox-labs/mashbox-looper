@@ -1,0 +1,51 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/looper-core",
+    "crates/looper-store",
+    "crates/looper-proxy",
+    "crates/looper-replay",
+    "crates/looper-analyze",
+    "crates/looper-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/mashbox-labs/mashbox-looper"
+
+[workspace.dependencies]
+looper-core = { path = "crates/looper-core" }
+looper-store = { path = "crates/looper-store" }
+looper-proxy = { path = "crates/looper-proxy" }
+looper-replay = { path = "crates/looper-replay" }
+looper-analyze = { path = "crates/looper-analyze" }
+
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+bytes = "1"
+http = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["full"] }
+hyper-util = { version = "0.1", features = ["full"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+tokio-rustls = "0.26"
+rustls-pemfile = "2"
+webpki-roots = "0.26"
+rcgen = { version = "0.13", features = ["x509-parser", "pem", "ring"] }
+rusqlite = { version = "0.32", features = ["bundled", "modern_sqlite"] }
+regex = "1"
+base64 = "0.22"
+flate2 = "1"
+brotli = "7"
+clap = { version = "4", features = ["derive"] }
+url = "2"
+chrono = { version = "0.4", features = ["serde"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tokio-tungstenite = { version = "0.24", features = ["rustls-tls-webpki-roots"] }
+futures-util = "0.3"
+quick-xml = "0.37"

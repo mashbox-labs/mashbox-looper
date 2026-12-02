@@ -1,0 +1,603 @@
+#!/usr/bin/env python3
+"""Compact 7-tool stdio MCP server for mashbox-looper (Python 3 stdlib only).
+
+Manages a resident `mashbox-looper serve --project <path>` subprocess with
+auto-restart and supports MCP protocol revisions 2024-11-05 through 2026-07-28.
+"""
+
+from __future__ import annotations
+
+import atexit
+import ctypes
+import json
+import os
+import shutil
+import signal
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+SERVER_NAME = "mashbox-looper-mcp"
+SERVER_VERSION = "0.2.0"
+MODERN_PROTOCOL = "2026-07-28"
+LEGACY_PROTOCOLS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
+ALL_PROTOCOLS = (MODERN_PROTOCOL, *LEGACY_PROTOCOLS)
+VERSION_KEY = "io.modelcontextprotocol/protocolVersion"
+CAPABILITIES_KEY = "io.modelcontextprotocol/clientCapabilities"
+SERVER_INFO_KEY = "io.modelcontextprotocol/serverInfo"
+
+PR_SET_PDEATHSIG = 1
+DEFAULT_PROJECT_REL = ".local/share/mashbox-looper/default.db"
+
+INSTRUCTIONS = (
+    "mashbox-looper: 7-tool HTTP/S, WebSocket & SSE proxy and web inspection MCP. "
+    "Workflow: ml_proxy(action='start'|'status'|'set_scope'|'set_rules'|'breakpoints'|'resolve_breakpoint') -> "
+    "ml_history(query/host/method/status) -> ml_inspect(id) -> "
+    "ml_replay(id/raw/profile) -> ml_diff(id_a+id_b or id+profiles) -> "
+    "ml_analyze(action='passive'|'sitemap'|'js_endpoints'|'openapi'|'trace') -> "
+    "ml_project(action='stats'|'tag'|'note'|'profile_set'|'finding_add'|'export_har'|'import_har'|'import_burp')."
+)
+
+# Compact 7-tool schema kept well under 4,400 bytes / 1,100 tokens total.
+TOOLS: list[dict[str, Any]] = [
+    {
+        "name": "ml_proxy",
+        "description": "Control local HTTP/S, WS & SSE proxy: start, stop, status, scope, rules, breakpoints.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": [
+                        "start",
+                        "stop",
+                        "status",
+                        "set_scope",
+                        "set_rules",
+                        "breakpoints",
+                        "resolve_breakpoint",
+                    ],
+                },
+                "listen": {"type": "string", "description": "Bind addr (default 127.0.0.1:8080)."},
+                "include": {"type": "array", "items": {"type": "string"}},
+                "exclude": {"type": "array", "items": {"type": "string"}},
+                "rules": {"type": "array", "items": {"type": "object"}},
+                "breakpoints": {"type": "array", "items": {"type": "object"}},
+                "id": {"type": "integer"},
+                "decision": {"type": "string"},
+                "override": {"type": "object"},
+            },
+            "required": ["action"],
+        },
+        "annotations": {"readOnlyHint": False},
+    },
+    {
+        "name": "ml_history",
+        "description": "FTS5 and structured search over captured HTTP traffic.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "FTS5 full-text query."},
+                "host": {"type": "string"},
+                "method": {"type": "string"},
+                "status": {"type": "integer"},
+                "path_prefix": {"type": "string"},
+                "tag": {"type": "string"},
+                "in_scope_only": {"type": "boolean"},
+                "limit": {"type": "integer"},
+                "offset": {"type": "integer"},
+            },
+        },
+        "annotations": {"readOnlyHint": True},
+    },
+    {
+        "name": "ml_inspect",
+        "description": "Inspect full raw + decoded request/response, JWTs, GraphQL, and WS messages.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "id": {"type": "integer", "description": "Exchange ID."},
+                "include_ws": {"type": "boolean"},
+                "decode_jwt": {"type": "boolean"},
+                "decode_graphql": {"type": "boolean"},
+                "max_body_bytes": {"type": "integer"},
+            },
+            "required": ["id"],
+        },
+        "annotations": {"readOnlyHint": True},
+    },
+    {
+        "name": "ml_replay",
+        "description": "Structured or exact raw-byte HTTP/1.1 repeater with optional session profile.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "id": {"type": "integer", "description": "Base exchange ID to replay."},
+                "url": {"type": "string"},
+                "method": {"type": "string"},
+                "headers": {"type": "object"},
+                "body": {"type": "string"},
+                "raw": {"type": "string", "description": "Exact raw HTTP/1.1 request bytes (UTF-8/CRLF)."},
+                "profile": {"type": "string", "description": "Saved session profile name."},
+                "follow_redirects": {"type": "boolean"},
+                "record": {"type": "boolean"},
+            },
+        },
+        "annotations": {"readOnlyHint": False},
+    },
+    {
+        "name": "ml_diff",
+        "description": "Semantic two-exchange diff OR multi-role auth-matrix replay & diff.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "id_a": {"type": "integer"},
+                "id_b": {"type": "integer"},
+                "id": {"type": "integer", "description": "Base exchange ID for auth-matrix replay."},
+                "profiles": {"type": "array", "items": {"type": "string"}},
+                "ignore_headers": {"type": "array", "items": {"type": "string"}},
+            },
+        },
+        "annotations": {"readOnlyHint": False},
+    },
+    {
+        "name": "ml_analyze",
+        "description": "Passive checks, sitemap, JS endpoints, OpenAPI 3.0 inference, or data-flow trace.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["passive", "sitemap", "js_endpoints", "openapi", "trace"],
+                },
+                "host": {"type": "string"},
+                "id": {"type": "integer"},
+                "value": {"type": "string", "description": "Optional value for trace."},
+                "limit": {"type": "integer"},
+            },
+            "required": ["action"],
+        },
+        "annotations": {"readOnlyHint": True},
+    },
+    {
+        "name": "ml_project",
+        "description": "Project stats, tags, notes, session profiles, findings, HAR/Burp/cURL/Markdown import/export.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": [
+                        "stats",
+                        "tag",
+                        "note",
+                        "profile_set",
+                        "profile_list",
+                        "profile_delete",
+                        "finding_add",
+                        "finding_list",
+                        "export_har",
+                        "export_curl",
+                        "export_markdown",
+                        "export_raw_http",
+                        "export_burp_xml",
+                        "import_har",
+                        "import_burp",
+                    ],
+                },
+                "id": {"type": "integer"},
+                "name": {"type": "string"},
+                "value": {"type": "string"},
+                "headers": {"type": "object"},
+                "cookies": {"type": "object"},
+                "strip_headers": {"type": "array", "items": {"type": "string"}},
+                "severity": {"type": "string", "enum": ["info", "low", "medium", "high", "critical"]},
+                "path": {"type": "string"},
+                "host": {"type": "string"},
+            },
+            "required": ["action"],
+        },
+        "annotations": {"readOnlyHint": False},
+    },
+]
+
+PROXY_ACTION_MAP = {
+    "start": "proxy_start",
+    "stop": "proxy_stop",
+    "status": "proxy_status",
+    "set_scope": "proxy_set_scope",
+    "set_rules": "proxy_set_rules",
+    "breakpoints": "proxy_breakpoints",
+    "resolve_breakpoint": "proxy_resolve_breakpoint",
+}
+
+
+def _set_pdeathsig() -> None:
+    """Ensure the Linux kernel kills the child daemon if this MCP process exits."""
+    if sys.platform != "linux":
+        return
+    try:
+        libc = ctypes.CDLL("libc.so.6")
+        libc.prctl(PR_SET_PDEATHSIG, signal.SIGKILL)
+    except Exception:
+        pass
+
+
+def _find_binary() -> str:
+    env_bin = os.environ.get("MASHBOX_LOOPER_BIN", "").strip()
+    here = Path(__file__).resolve().parent
+    candidates = [
+        env_bin,
+        str(here / "mashbox-looper"),
+        str(here.parent.parent / "target" / "release" / "mashbox-looper"),
+        str(Path.home() / ".local" / "bin" / "mashbox-looper"),
+        shutil.which("mashbox-looper") or "",
+    ]
+    for cand in candidates:
+        if cand and os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return cand
+    raise RuntimeError(
+        "mashbox-looper binary not found; set MASHBOX_LOOPER_BIN or add mashbox-looper to PATH"
+    )
+
+
+def _resolve_project_path() -> str:
+    raw = os.environ.get("MASHBOX_LOOPER_PROJECT", "").strip()
+    if raw:
+        p = Path(os.path.expanduser(raw))
+    else:
+        p = Path.home() / DEFAULT_PROJECT_REL
+    p.parent.mkdir(parents=True, exist_ok=True)
+    return str(p)
+
+
+class DaemonOpError(RuntimeError):
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(f"[{code}] {message}")
+        self.code = code
+        self.message = message
+
+
+class LooperDaemon:
+    """Resident `mashbox-looper serve --project <path>` subprocess with auto-restart."""
+
+    def __init__(self) -> None:
+        self.project_path = _resolve_project_path()
+        self.proc: subprocess.Popen[str] | None = None
+        self.req_id = 0
+
+    def alive(self) -> bool:
+        return self.proc is not None and self.proc.poll() is None
+
+    def _start(self) -> None:
+        self.close()
+        bin_path = _find_binary()
+        cmd = [bin_path, "serve", "--project", self.project_path]
+        self.proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            bufsize=1,
+            preexec_fn=_set_pdeathsig,
+        )
+
+    def _ensure_started(self) -> None:
+        if not self.alive():
+            self._start()
+
+    def close(self) -> None:
+        proc = self.proc
+        self.proc = None
+        if proc is None:
+            return
+        try:
+            if proc.stdin and not proc.stdin.closed:
+                proc.stdin.close()
+        except Exception:
+            pass
+        try:
+            proc.wait(timeout=2.0)
+        except subprocess.TimeoutExpired:
+            try:
+                proc.terminate()
+                proc.wait(timeout=1.5)
+            except Exception:
+                try:
+                    proc.kill()
+                    proc.wait(timeout=1.0)
+                except Exception:
+                    pass
+        except Exception:
+            pass
+        for stream in (proc.stdout, proc.stderr):
+            try:
+                if stream and not stream.closed:
+                    stream.close()
+            except Exception:
+                pass
+
+    def _drain_stderr(self) -> str:
+        if self.proc is None or self.proc.stderr is None:
+            return ""
+        try:
+            self.proc.wait(timeout=0.5)
+        except Exception:
+            pass
+        try:
+            return self.proc.stderr.read(4096).strip()
+        except Exception:
+            return ""
+
+    def call(self, op: str, params: dict[str, Any] | None = None) -> Any:
+        last_err: Exception | None = None
+        for attempt in range(2):
+            self._ensure_started()
+            assert self.proc is not None and self.proc.stdin is not None and self.proc.stdout is not None
+            self.req_id += 1
+            req: dict[str, Any] = {"id": self.req_id, "op": op, "params": params or {}}
+            try:
+                self.proc.stdin.write(json.dumps(req, separators=(",", ":")) + "\n")
+                self.proc.stdin.flush()
+                line = self.proc.stdout.readline()
+            except BrokenPipeError as exc:
+                tail = self._drain_stderr()
+                self.close()
+                last_err = RuntimeError(f"daemon exited unexpectedly: {tail or exc}")
+                if attempt == 0:
+                    continue
+                raise last_err from exc
+            if not line:
+                tail = self._drain_stderr()
+                rc = self.proc.poll() if self.proc else None
+                self.close()
+                last_err = RuntimeError(f"daemon closed (exit={rc}): {tail or 'no output'}")
+                if attempt == 0:
+                    continue
+                raise last_err
+            resp = json.loads(line)
+            if not resp.get("ok"):
+                err = resp.get("error")
+                if isinstance(err, dict):
+                    code = str(err.get("code") or "error")
+                    msg = str(err.get("message") or json.dumps(err))
+                else:
+                    code = "error"
+                    msg = str(err or "unknown daemon error")
+                raise DaemonOpError(code, msg)
+            return resp.get("result")
+        raise last_err or RuntimeError("daemon call failed")
+
+
+def _handle_tool(daemon: LooperDaemon, name: str, args: dict[str, Any]) -> str:
+    if name == "ml_proxy":
+        action = args.get("action")
+        if not isinstance(action, str) or action not in PROXY_ACTION_MAP:
+            raise ValueError(f"ml_proxy requires action in {sorted(PROXY_ACTION_MAP)}")
+        op = PROXY_ACTION_MAP[action]
+        params = {k: v for k, v in args.items() if k != "action" and v is not None}
+        res = daemon.call(op, params)
+        return json.dumps(res, indent=2)
+
+    if name == "ml_history":
+        params = {k: v for k, v in args.items() if v is not None}
+        res = daemon.call("history", params)
+        return json.dumps(res, indent=2)
+
+    if name == "ml_inspect":
+        if "id" not in args or not isinstance(args["id"], int):
+            raise ValueError("ml_inspect requires integer `id`")
+        params = {k: v for k, v in args.items() if v is not None}
+        res = daemon.call("inspect", params)
+        return json.dumps(res, indent=2)
+
+    if name == "ml_replay":
+        params = {k: v for k, v in args.items() if v is not None}
+        if not any(k in params for k in ("id", "url", "raw")):
+            raise ValueError("ml_replay requires at least one of `id`, `url`, or `raw`")
+        res = daemon.call("replay", params)
+        return json.dumps(res, indent=2)
+
+    if name == "ml_diff":
+        params = {k: v for k, v in args.items() if v is not None}
+        has_pair = "id_a" in params and "id_b" in params
+        has_matrix = "id" in params and isinstance(params.get("profiles"), list) and len(params["profiles"]) > 0
+        if not (has_pair or has_matrix):
+            raise ValueError("ml_diff requires either (`id_a` and `id_b`) or (`id` and non-empty `profiles`)")
+        res = daemon.call("diff", params)
+        return json.dumps(res, indent=2)
+
+    if name == "ml_analyze":
+        action = args.get("action")
+        if action not in ("passive", "sitemap", "js_endpoints", "openapi", "trace"):
+            raise ValueError("ml_analyze requires action in ('passive', 'sitemap', 'js_endpoints', 'openapi', 'trace')")
+        params = {k: v for k, v in args.items() if v is not None}
+        res = daemon.call("analyze", params)
+        return json.dumps(res, indent=2)
+
+    if name == "ml_project":
+        action = args.get("action")
+        if not isinstance(action, str) or not action.strip():
+            raise ValueError("ml_project requires string `action`")
+        params = {k: v for k, v in args.items() if v is not None}
+        res = daemon.call("project", params)
+        return json.dumps(res, indent=2)
+
+    raise KeyError(
+        f"unknown tool `{name}`; available tools: " + ", ".join(t["name"] for t in TOOLS)
+    )
+
+
+def _write_msg(obj: dict[str, Any]) -> None:
+    sys.stdout.write(json.dumps(obj, separators=(",", ":")) + "\n")
+    sys.stdout.flush()
+
+
+def _rpc_error(msg_id: Any, code: int, message: str, data: Any = None) -> dict[str, Any]:
+    err: dict[str, Any] = {"code": code, "message": message}
+    if data is not None:
+        err["data"] = data
+    return {"jsonrpc": "2.0", "id": msg_id, "error": err}
+
+
+def _wrap_modern(result: dict[str, Any], modern: bool) -> dict[str, Any]:
+    if not modern:
+        return result
+    wrapped = {
+        "resultType": "complete",
+        "_meta": {SERVER_INFO_KEY: {"name": SERVER_NAME, "version": SERVER_VERSION}},
+    }
+    wrapped.update(result)
+    return wrapped
+
+
+def main() -> int:
+    daemon = LooperDaemon()
+    atexit.register(daemon.close)
+
+    def _on_signal(_signum: int, _frame: Any) -> None:
+        daemon.close()
+        raise SystemExit(0)
+
+    for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        try:
+            signal.signal(sig, _on_signal)
+        except Exception:
+            pass
+
+    try:
+        for raw_line in sys.stdin:
+            line = raw_line.strip()
+            if not line:
+                continue
+            try:
+                req = json.loads(line)
+            except json.JSONDecodeError as exc:
+                _write_msg(_rpc_error(None, -32700, f"parse error: {exc}"))
+                continue
+            if not isinstance(req, dict):
+                _write_msg(_rpc_error(None, -32600, "request must be a JSON object"))
+                continue
+
+            msg_id = req.get("id")
+            method = req.get("method")
+            params = req.get("params") if isinstance(req.get("params"), dict) else {}
+
+            if msg_id is None:
+                continue
+
+            if not isinstance(method, str):
+                _write_msg(_rpc_error(msg_id, -32600, "invalid request: missing method"))
+                continue
+
+            meta = params.get("_meta") if isinstance(params.get("_meta"), dict) else None
+            modern = False
+            if meta is not None and VERSION_KEY in meta:
+                requested = meta.get(VERSION_KEY)
+                if requested not in ALL_PROTOCOLS:
+                    _write_msg(
+                        _rpc_error(
+                            msg_id,
+                            -32022,
+                            "Unsupported protocol version",
+                            {"supported": list(ALL_PROTOCOLS), "requested": requested},
+                        )
+                    )
+                    continue
+                if requested == MODERN_PROTOCOL and CAPABILITIES_KEY not in meta:
+                    _write_msg(_rpc_error(msg_id, -32602, f"Invalid params: _meta needs {CAPABILITIES_KEY}"))
+                    continue
+                modern = requested == MODERN_PROTOCOL
+
+            if method == "initialize":
+                req_ver = params.get("protocolVersion")
+                proto = req_ver if req_ver in ALL_PROTOCOLS else LEGACY_PROTOCOLS[0]
+                _write_msg({
+                    "jsonrpc": "2.0",
+                    "id": msg_id,
+                    "result": _wrap_modern(
+                        {
+                            "protocolVersion": proto,
+                            "capabilities": {"tools": {"listChanged": False}},
+                            "serverInfo": {"name": SERVER_NAME, "version": SERVER_VERSION},
+                            "instructions": INSTRUCTIONS,
+                        },
+                        modern,
+                    ),
+                })
+                continue
+
+            if method == "server/discover":
+                res: dict[str, Any] = {
+                    "resultType": "complete",
+                    "supportedVersions": list(ALL_PROTOCOLS),
+                    "capabilities": {"tools": {"listChanged": False}},
+                    "instructions": INSTRUCTIONS,
+                    "ttlMs": 3600000,
+                    "cacheScope": "public",
+                }
+                _write_msg({"jsonrpc": "2.0", "id": msg_id, "result": res})
+                continue
+
+            if method == "ping":
+                _write_msg({"jsonrpc": "2.0", "id": msg_id, "result": _wrap_modern({}, modern)})
+                continue
+
+            if method == "tools/list":
+                _write_msg({"jsonrpc": "2.0", "id": msg_id, "result": _wrap_modern({"tools": TOOLS}, modern)})
+                continue
+
+            if method == "resources/list":
+                _write_msg({"jsonrpc": "2.0", "id": msg_id, "result": _wrap_modern({"resources": []}, modern)})
+                continue
+
+            if method == "prompts/list":
+                _write_msg({"jsonrpc": "2.0", "id": msg_id, "result": _wrap_modern({"prompts": []}, modern)})
+                continue
+
+            if method == "tools/call":
+                tname = params.get("name")
+                if not isinstance(tname, str):
+                    _write_msg(_rpc_error(msg_id, -32602, "tools/call requires params.name"))
+                    continue
+                targs = params.get("arguments")
+                if targs is None:
+                    targs = {}
+                if not isinstance(targs, dict):
+                    _write_msg(_rpc_error(msg_id, -32602, "tools/call arguments must be an object"))
+                    continue
+                try:
+                    text = _handle_tool(daemon, tname, targs)
+                    _write_msg({
+                        "jsonrpc": "2.0",
+                        "id": msg_id,
+                        "result": _wrap_modern(
+                            {"content": [{"type": "text", "text": text}], "isError": False},
+                            modern,
+                        ),
+                    })
+                except KeyError as exc:
+                    _write_msg(_rpc_error(msg_id, -32602, str(exc)))
+                except Exception as exc:
+                    _write_msg({
+                        "jsonrpc": "2.0",
+                        "id": msg_id,
+                        "result": _wrap_modern(
+                            {"content": [{"type": "text", "text": f"error: {exc}"}], "isError": True},
+                            modern,
+                        ),
+                    })
+                continue
+
+            _write_msg(_rpc_error(msg_id, -32601, f"method not found: {method}"))
+    finally:
+        daemon.close()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
