@@ -33,7 +33,12 @@ jobs:
         run: cargo test --workspace
 
       - name: Check MCP server syntax
-        run: python3 -m py_compile extras/mashbox-looper-mcp/server.py
+        run: python3 -m py_compile extras/mashbox-looper-mcp/server.py extras/mashbox-looper-mcp/test_mcp.py
+
+      - name: Run MCP integration tests
+        run: |
+          cargo build --bin mashbox-looper
+          python3 -m unittest discover -s extras/mashbox-looper-mcp -p 'test_*.py' -v
 
   release-build:
     name: Release Binary (${{ matrix.os }})

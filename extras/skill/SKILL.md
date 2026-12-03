@@ -19,8 +19,9 @@ The 7-tool MCP schema is self-describing (`ml_proxy`, `ml_history`, `ml_inspect`
    ml_history({"host": "api.example.com", "in_scope_only": true, "limit": 25})
    ml_inspect({"id": 42, "decode_jwt": true, "decode_graphql": true, "include_ws": true})
    ```
-3. **Replay & diff across roles** (see Auth-Matrix recipe below):
+3. **Replay & diff across roles** (structured `url`, captured `id`, or `raw` HTTP/1.1):
    ```json
+   ml_replay({"url": "https://api.example.com/v1/me", "method": "GET", "headers": {"Accept": "application/json"}, "record": true})
    ml_replay({"id": 42, "headers": {"X-Debug": "1"}, "record": true})
    ml_diff({"id_a": 42, "id_b": 43})
    ```

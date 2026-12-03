@@ -217,6 +217,7 @@ pub enum Severity {
     Low,
     Medium,
     High,
+    Critical,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -241,6 +242,9 @@ pub struct HistoryFilter {
     pub status_max: Option<u16>,
     pub content_type: Option<String>,
     pub path_contains: Option<String>,
+    #[serde(default)]
+    pub path_prefix: Option<String>,
+    #[serde(alias = "query")]
     pub search: Option<String>, // FTS5 or substring query
     pub tag: Option<String>,
     pub source: Option<String>,

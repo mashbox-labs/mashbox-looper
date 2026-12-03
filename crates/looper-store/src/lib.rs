@@ -297,6 +297,10 @@ impl LooperStore {
             conditions.push("e.path LIKE '%' || ? || '%'");
             values.push(Value::Text(path_contains.clone()));
         }
+        if let Some(ref path_prefix) = filter.path_prefix {
+            conditions.push("e.path LIKE ? || '%'");
+            values.push(Value::Text(path_prefix.clone()));
+        }
         if let Some(ref tag) = filter.tag {
             conditions.push("EXISTS (SELECT 1 FROM json_each(e.tags) WHERE value = ?)");
             values.push(Value::Text(tag.clone()));
@@ -875,6 +879,7 @@ fn severity_to_str(sev: Severity) -> &'static str {
         Severity::Low => "low",
         Severity::Medium => "medium",
         Severity::High => "high",
+        Severity::Critical => "critical",
     }
 }
 
@@ -884,6 +889,7 @@ fn severity_from_str(s: &str) -> Result<Severity> {
         "low" => Ok(Severity::Low),
         "medium" => Ok(Severity::Medium),
         "high" => Ok(Severity::High),
+        "critical" => Ok(Severity::Critical),
         other => Err(LooperError::Store(format!("unknown severity: {other}"))),
     }
 }

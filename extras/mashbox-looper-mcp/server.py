@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Any
 
 SERVER_NAME = "mashbox-looper-mcp"
-SERVER_VERSION = "0.2.0"
+SERVER_VERSION = "0.2.1"
 MODERN_PROTOCOL = "2026-07-28"
 LEGACY_PROTOCOLS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 ALL_PROTOCOLS = (MODERN_PROTOCOL, *LEGACY_PROTOCOLS)
@@ -32,18 +32,25 @@ DEFAULT_PROJECT_REL = ".local/share/mashbox-looper/default.db"
 
 INSTRUCTIONS = (
     "mashbox-looper: 7-tool HTTP/S, WebSocket & SSE proxy and web inspection MCP. "
-    "Workflow: ml_proxy(action='start'|'status'|'set_scope'|'set_rules'|'breakpoints'|'resolve_breakpoint') -> "
-    "ml_history(query/host/method/status) -> ml_inspect(id) -> "
-    "ml_replay(id/raw/profile) -> ml_diff(id_a+id_b or id+profiles) -> "
+    "Workflow: ml_proxy(action='start'|'status'|'set_scope'|'set_rules'|'breakpoints'|'resolve_breakpoint'; "
+    "set_scope accepts include/exclude arrays OR rules:[{action:'include'|'exclude',pattern}]) -> "
+    "ml_history(query/host/method/status/path_prefix/in_scope_only) -> ml_inspect(id) -> "
+    "ml_replay(id OR url+method/headers/body OR raw/raw_http1 string/object; profile/record/follow_redirects) -> "
+    "ml_diff(id_a+id_b or id+profiles) -> "
     "ml_analyze(action='passive'|'sitemap'|'js_endpoints'|'openapi'|'trace') -> "
-    "ml_project(action='stats'|'tag'|'note'|'profile_set'|'finding_add'|'export_har'|'import_har'|'import_burp')."
+    "ml_project(action='stats'|'tag'|'note'|'profile_set'|'finding_add'|'finding_list'|'export_har'|'import_har'|'import_burp')."
 )
 
-# Compact 7-tool schema kept well under 4,400 bytes / 1,100 tokens total.
+# Compact 7-tool schema with accurate parameter names and concrete 1-line examples.
 TOOLS: list[dict[str, Any]] = [
     {
         "name": "ml_proxy",
-        "description": "Control local HTTP/S, WS & SSE proxy: start, stop, status, scope, rules, breakpoints.",
+        "description": (
+            "Control local HTTP/S, WS & SSE proxy: start, stop, status, set_scope, set_rules, "
+            "breakpoints, resolve_breakpoint. "
+            "Simplest set_scope: {\"action\":\"set_scope\",\"include\":[\"api.example.com\"],\"exclude\":[\"*.sentry.io\"]} "
+            "(also accepts rules:[{\"action\":\"include\"|\"exclude\",\"pattern\":\"...\"}])."
+        ),
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -60,12 +67,24 @@ TOOLS: list[dict[str, Any]] = [
                     ],
                 },
                 "listen": {"type": "string", "description": "Bind addr (default 127.0.0.1:8080)."},
-                "include": {"type": "array", "items": {"type": "string"}},
-                "exclude": {"type": "array", "items": {"type": "string"}},
-                "rules": {"type": "array", "items": {"type": "object"}},
+                "include": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Hosts/patterns to include (for set_scope).",
+                },
+                "exclude": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Hosts/patterns to exclude (for set_scope).",
+                },
+                "rules": {
+                    "type": "array",
+                    "items": {"type": "object"},
+                    "description": "Scope rules ({action:'include'|'exclude' or include:bool, pattern/host_pattern}) or match/replace rules.",
+                },
                 "breakpoints": {"type": "array", "items": {"type": "object"}},
                 "id": {"type": "integer"},
-                "decision": {"type": "string"},
+                "decision": {"type": "string", "description": "forward|continue|drop|modify."},
                 "override": {"type": "object"},
             },
             "required": ["action"],
@@ -109,19 +128,35 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "ml_replay",
-        "description": "Structured or exact raw-byte HTTP/1.1 repeater with optional session profile.",
+        "description": (
+            "Replay an HTTP request. 3 simple modes: "
+            "(1) Structured: {\"url\":\"https://api.example.com/v1/me\",\"method\":\"GET\",\"headers\":{\"Accept\":\"application/json\"},\"record\":true}; "
+            "(2) Captured ID: {\"id\":42,\"profile\":\"user\",\"record\":true}; "
+            "(3) Raw HTTP/1.1: {\"raw\":\"GET /v1/me HTTP/1.1\\r\\nHost: api.example.com\\r\\n\\r\\n\",\"record\":true} "
+            "(CRLF or LF; Host/TLS auto-detected; raw_http1 and {host,port,use_tls,raw} object or JSON string also accepted)."
+        ),
         "inputSchema": {
             "type": "object",
             "properties": {
-                "id": {"type": "integer", "description": "Base exchange ID to replay."},
-                "url": {"type": "string"},
-                "method": {"type": "string"},
-                "headers": {"type": "object"},
-                "body": {"type": "string"},
-                "raw": {"type": "string", "description": "Exact raw HTTP/1.1 request bytes (UTF-8/CRLF)."},
+                "id": {"type": "integer", "description": "Captured exchange ID to replay (optional)."},
+                "url": {"type": "string", "description": "Full http(s):// URL for structured replay."},
+                "method": {"type": "string", "description": "HTTP method (default GET)."},
+                "headers": {"type": "object", "description": "Header map {Name: Value}."},
+                "body": {"type": "string", "description": "UTF-8 request body."},
+                "raw": {
+                    "description": "Raw HTTP/1.1 string (CRLF or LF, Host auto-detected) or {host,port,use_tls,raw} object/JSON string.",
+                },
+                "raw_http1": {
+                    "description": "Alias for raw (HTTP/1.1 string or {host,port,use_tls,raw} object/JSON string).",
+                },
+                "host": {"type": "string", "description": "Optional target host override."},
+                "port": {"type": "integer", "description": "Optional target port override (default 443/80)."},
+                "use_tls": {"type": "boolean", "description": "Optional TLS override (default true unless http:// or port 80)."},
                 "profile": {"type": "string", "description": "Saved session profile name."},
-                "follow_redirects": {"type": "boolean"},
-                "record": {"type": "boolean"},
+                "follow_redirects": {"type": "boolean", "description": "Follow 3xx redirects (default false)."},
+                "record": {"type": "boolean", "description": "Save replayed exchange to project store (alias: save)."},
+                "save": {"type": "boolean", "description": "Alias for record."},
+                "accept_invalid_certs": {"type": "boolean"},
             },
         },
         "annotations": {"readOnlyHint": False},
@@ -397,8 +432,11 @@ def _handle_tool(daemon: LooperDaemon, name: str, args: dict[str, Any]) -> str:
 
     if name == "ml_replay":
         params = {k: v for k, v in args.items() if v is not None}
-        if not any(k in params for k in ("id", "url", "raw")):
-            raise ValueError("ml_replay requires at least one of `id`, `url`, or `raw`")
+        if not any(k in params for k in ("id", "url", "raw", "raw_http1", "raw_request", "request")):
+            raise ValueError(
+                'ml_replay requires one of `url`, `id`, or `raw`/`raw_http1`. '
+                'Simplest call: {"url":"https://api.example.com/v1/me","method":"GET","record":true}'
+            )
         res = daemon.call("replay", params)
         return json.dumps(res, indent=2)
 

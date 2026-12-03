@@ -1,19 +1,20 @@
 use base64::Engine;
+use chrono::Utc;
 use looper_analyze::{
     analyze_exchange, build_sitemap, decompress_body, extract_js_endpoints, find_jwts_in_exchange,
     infer_openapi, parse_graphql_request, parse_sse_events, trace_provenance,
 };
 use looper_core::{
-    HeaderPair, HistoryFilter, HttpExchange, LooperError, MatchReplaceRule, Result, ScopeRule,
-    SessionProfile,
+    is_in_scope, Finding, HeaderPair, HistoryFilter, HttpExchange, LooperError, MatchReplaceRule,
+    Result, ScopeRule, SessionProfile, Severity,
 };
 use looper_proxy::{
     BreakpointRule, CapturedEvent, CertificateAuthority, InterceptDecision, ProxyConfig,
     ProxyHandle, ProxyServer,
 };
 use looper_replay::{
-    apply_session_profile, diff_exchanges, run_auth_matrix, ReplayClient, ReplayOverrides,
-    ReplayRequest,
+    apply_session_profile, diff_exchanges, run_auth_matrix, ExchangeDiff, ReplayClient,
+    ReplayOverrides, ReplayRequest,
 };
 use looper_store::{export_burp_xml, export_curl, export_markdown, export_raw_http, LooperStore};
 use serde::{Deserialize, Serialize};
@@ -26,6 +27,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tracing::{error, warn};
+use url::Url;
 
 const DEFAULT_MAX_BODY_BYTES: usize = 64 * 1024;
 
@@ -240,20 +242,53 @@ impl DaemonState {
     }
 
     fn op_proxy_set_scope(&mut self, params: Value) -> Result<Value> {
-        #[derive(Debug, Deserialize)]
+        #[derive(Debug, Default, Deserialize)]
         struct Params {
-            rules: Vec<ScopeRule>,
+            include: Option<Value>,
+            allow: Option<Value>,
+            exclude: Option<Value>,
+            deny: Option<Value>,
+            rules: Option<Vec<Value>>,
         }
         let p: Params = parse_params(params)?;
-        self.store.save_scope_rules(&p.rules)?;
+        if p.include.is_none()
+            && p.allow.is_none()
+            && p.exclude.is_none()
+            && p.deny.is_none()
+            && p.rules.is_none()
+        {
+            return Err(LooperError::InvalidInput(
+                "set_scope requires 'include'/'allow', 'exclude'/'deny', or 'rules'. Example: {\"action\":\"set_scope\",\"include\":[\"api.example.com\"],\"exclude\":[\"*.sentry.io\"]}".to_string(),
+            ));
+        }
+
+        let mut rules: Vec<ScopeRule> = Vec::new();
+        for inc in [p.include, p.allow].into_iter().flatten() {
+            for pat in parse_string_or_list(inc, "include")? {
+                rules.push(build_scope_rule(true, &pat, None)?);
+            }
+        }
+        if let Some(raw_rules) = p.rules {
+            for item in raw_rules {
+                rules.push(parse_scope_rule_value(item)?);
+            }
+        }
+        for exc in [p.exclude, p.deny].into_iter().flatten() {
+            for pat in parse_string_or_list(exc, "exclude")? {
+                rules.push(build_scope_rule(false, &pat, None)?);
+            }
+        }
+
+        self.store.save_scope_rules(&rules)?;
         if let Some(ref running) = self.proxy {
             if let Ok(mut guard) = running.scope_rules.write() {
-                *guard = p.rules.clone();
+                *guard = rules.clone();
             }
         }
         Ok(json!({
             "saved": true,
-            "count": p.rules.len(),
+            "count": rules.len(),
+            "rules": rules,
         }))
     }
 
@@ -277,11 +312,37 @@ impl DaemonState {
 
     fn op_proxy_breakpoints(&mut self, params: Value) -> Result<Value> {
         #[derive(Debug, Default, Deserialize)]
+        struct BpInput {
+            name: Option<String>,
+            enabled: Option<bool>,
+            host_pattern: Option<String>,
+            host: Option<String>,
+            pattern: Option<String>,
+            path_prefix: Option<String>,
+            method: Option<String>,
+        }
+        #[derive(Debug, Default, Deserialize)]
         struct Params {
-            rules: Option<Vec<BreakpointRule>>,
+            rules: Option<Vec<BpInput>>,
+            breakpoints: Option<Vec<BpInput>>,
         }
         let p: Params = parse_params(params)?;
-        if let Some(rules) = p.rules {
+        if let Some(raw_rules) = p.rules.or(p.breakpoints) {
+            let rules: Vec<BreakpointRule> = raw_rules
+                .into_iter()
+                .enumerate()
+                .map(|(idx, r)| BreakpointRule {
+                    name: r.name.unwrap_or_else(|| format!("bp-{}", idx + 1)),
+                    enabled: r.enabled.unwrap_or(true),
+                    host_pattern: r
+                        .host_pattern
+                        .or(r.host)
+                        .or(r.pattern)
+                        .unwrap_or_else(|| "*".to_string()),
+                    path_prefix: r.path_prefix,
+                    method: r.method,
+                })
+                .collect();
             self.breakpoint_rules = rules.clone();
             if let Some(ref running) = self.proxy {
                 if let Ok(mut guard) = running.handle.breakpoints.write() {
@@ -305,6 +366,7 @@ impl DaemonState {
         struct OverrideParams {
             #[serde(default)]
             set_headers: Vec<HeaderPair>,
+            headers: Option<Value>,
             body: Option<String>,
             body_base64: Option<String>,
         }
@@ -320,30 +382,46 @@ impl DaemonState {
             return Err(LooperError::Proxy("proxy is not running".to_string()));
         };
 
+        let parse_override = |ov: OverrideParams| -> Result<(Vec<HeaderPair>, Option<Vec<u8>>)> {
+            let mut set_headers = ov.set_headers;
+            if let Some(hdrs) = ov.headers {
+                set_headers.extend(parse_headers_value(hdrs)?);
+            }
+            let body = if let Some(b64) = ov.body_base64 {
+                Some(
+                    base64::engine::general_purpose::STANDARD
+                        .decode(b64)
+                        .map_err(|e| {
+                            LooperError::InvalidInput(format!("invalid body_base64: {e}"))
+                        })?,
+                )
+            } else {
+                ov.body.map(String::into_bytes)
+            };
+            Ok((set_headers, body))
+        };
+
         let decision = match p.decision.to_ascii_lowercase().as_str() {
-            "forward" => InterceptDecision::Forward,
+            "forward" | "continue" => {
+                if let Some(ov) = p.override_data {
+                    let (set_headers, body) = parse_override(ov)?;
+                    if !set_headers.is_empty() || body.is_some() {
+                        InterceptDecision::Modify { set_headers, body }
+                    } else {
+                        InterceptDecision::Forward
+                    }
+                } else {
+                    InterceptDecision::Forward
+                }
+            }
             "drop" => InterceptDecision::Drop,
             "modify" => {
-                let ov = p.override_data.unwrap_or_default();
-                let body = if let Some(b64) = ov.body_base64 {
-                    Some(
-                        base64::engine::general_purpose::STANDARD
-                            .decode(b64)
-                            .map_err(|e| {
-                                LooperError::InvalidInput(format!("invalid body_base64: {e}"))
-                            })?,
-                    )
-                } else {
-                    ov.body.map(String::into_bytes)
-                };
-                InterceptDecision::Modify {
-                    set_headers: ov.set_headers,
-                    body,
-                }
+                let (set_headers, body) = parse_override(p.override_data.unwrap_or_default())?;
+                InterceptDecision::Modify { set_headers, body }
             }
             other => {
                 return Err(LooperError::InvalidInput(format!(
-                    "invalid breakpoint decision '{other}' (expected forward|drop|modify)"
+                    "invalid breakpoint decision '{other}' (expected forward|continue|drop|modify)"
                 )))
             }
         };
@@ -357,8 +435,31 @@ impl DaemonState {
     }
 
     fn op_history(&self, params: Value) -> Result<Value> {
-        let filter: HistoryFilter = parse_params(params)?;
-        let rows = self.store.query_history(&filter)?;
+        #[derive(Debug, Default, Deserialize)]
+        struct Params {
+            #[serde(flatten)]
+            filter: HistoryFilter,
+            #[serde(default)]
+            in_scope_only: bool,
+        }
+        let mut p: Params = parse_params(params)?;
+        let rows = if p.in_scope_only {
+            let scope_rules = self.store.load_scope_rules()?;
+            let limit = p.filter.limit.take();
+            let offset = p.filter.offset.take().unwrap_or(0);
+            let all = self.store.query_history(&p.filter)?;
+            let mut filtered: Vec<_> = all
+                .into_iter()
+                .filter(|r| is_in_scope(&scope_rules, &r.host, &r.path))
+                .skip(offset)
+                .collect();
+            if let Some(lim) = limit {
+                filtered.truncate(lim);
+            }
+            filtered
+        } else {
+            self.store.query_history(&p.filter)?
+        };
         Ok(json!({
             "count": rows.len(),
             "exchanges": rows,
@@ -371,6 +472,10 @@ impl DaemonState {
             id: i64,
             #[serde(default = "default_true")]
             decode: bool,
+            #[serde(default = "default_true")]
+            include_ws: bool,
+            decode_jwt: Option<bool>,
+            decode_graphql: Option<bool>,
             #[serde(default = "default_max_body_bytes")]
             max_body_bytes: usize,
         }
@@ -379,12 +484,18 @@ impl DaemonState {
             .store
             .get_exchange(p.id)?
             .ok_or_else(|| LooperError::Store(format!("exchange {} not found", p.id)))?;
-        let ws_messages = self.store.list_ws_messages(p.id)?;
+        let ws_messages = if p.include_ws {
+            self.store.list_ws_messages(p.id)?
+        } else {
+            Vec::new()
+        };
 
-        Ok(build_inspect_json(
+        Ok(build_inspect_json_opts(
             &ex,
             &ws_messages,
             p.decode,
+            p.decode_jwt.unwrap_or(p.decode),
+            p.decode_graphql.unwrap_or(p.decode),
             p.max_body_bytes,
         ))
     }
@@ -393,50 +504,183 @@ impl DaemonState {
         #[derive(Debug, Default, Deserialize)]
         struct Params {
             id: Option<i64>,
+            url: Option<String>,
+            method: Option<String>,
+            headers: Option<Value>,
+            body: Option<Value>,
+            data: Option<Value>,
+            payload: Option<Value>,
+            json: Option<Value>,
+            body_base64: Option<String>,
+            raw: Option<Value>,
             raw_http1: Option<Value>,
+            raw_request: Option<Value>,
+            request: Option<Value>,
+            host: Option<String>,
+            port: Option<u16>,
+            use_tls: Option<bool>,
             overrides: Option<ReplayOverrides>,
             profile: Option<String>,
             #[serde(default)]
+            follow_redirects: bool,
+            #[serde(default)]
             save: bool,
+            #[serde(default)]
+            record: bool,
             #[serde(default)]
             accept_invalid_certs: bool,
         }
 
         let p: Params = parse_params(params)?;
+        let should_save = p.save || p.record;
         let client = ReplayClient::new(p.accept_invalid_certs);
 
-        let mut replayed = if let Some(raw_val) = p.raw_http1 {
-            let req = parse_raw_http1_request(&self.store, p.id, raw_val)?;
-            client.execute(&req).await?
+        let mut extra_headers = match p.headers {
+            Some(v) => parse_headers_value(v)?,
+            None => Vec::new(),
+        };
+        let mut inferred_json_ct = false;
+        let body_override = if let Some(b64) = p.body_base64 {
+            Some(
+                base64::engine::general_purpose::STANDARD
+                    .decode(b64)
+                    .map_err(|e| LooperError::InvalidInput(format!("invalid body_base64: {e}")))?,
+            )
+        } else if let Some(json_val) = p.json {
+            inferred_json_ct = true;
+            Some(serde_json::to_vec(&json_val)?)
+        } else if let Some(body_val) = p.body.or(p.data).or(p.payload) {
+            match body_val {
+                Value::String(s) => Some(s.into_bytes()),
+                Value::Null => None,
+                other => {
+                    inferred_json_ct = true;
+                    Some(serde_json::to_vec(&other)?)
+                }
+            }
+        } else {
+            None
+        };
+        if inferred_json_ct
+            && !extra_headers
+                .iter()
+                .any(|h| h.name.eq_ignore_ascii_case("content-type"))
+        {
+            extra_headers.push(HeaderPair::new("Content-Type", "application/json"));
+        }
+
+        let loaded_profile = match p.profile {
+            Some(ref profile_name) => {
+                let prof = self.store.get_session(profile_name)?.ok_or_else(|| {
+                    LooperError::Store(format!("session profile '{profile_name}' not found"))
+                })?;
+                Some(prof)
+            }
+            None => None,
+        };
+
+        let raw_val = pick_raw_input([p.raw, p.raw_http1, p.raw_request, p.request]);
+
+        let mut replayed = if let Some(raw_val) = raw_val {
+            let req = build_raw_replay_request(
+                &self.store,
+                raw_val,
+                p.id,
+                p.url.as_deref(),
+                p.host.as_deref(),
+                p.port,
+                p.use_tls,
+                &extra_headers,
+                loaded_profile.as_ref(),
+            )?;
+            let first = client.execute(&req).await?;
+            if p.follow_redirects {
+                follow_redirects(&client, first, 10).await?
+            } else {
+                first
+            }
         } else if let Some(id) = p.id {
             let mut ex = self
                 .store
                 .get_exchange(id)?
                 .ok_or_else(|| LooperError::Store(format!("exchange {id} not found")))?;
-            if let Some(profile_name) = p.profile {
-                let prof = self.store.get_session(&profile_name)?.ok_or_else(|| {
-                    LooperError::Store(format!("session profile '{profile_name}' not found"))
-                })?;
-                ex = apply_session_profile(&ex, &prof);
+            if let Some(ref url_str) = p.url {
+                let parsed = parse_http_url(url_str)?;
+                ex.scheme = parsed.scheme;
+                ex.host = parsed.host;
+                ex.port = parsed.port;
+                ex.path = parsed.path;
+                ex.query = parsed.query;
+                ex.req_headers
+                    .retain(|h| !h.name.eq_ignore_ascii_case("host"));
+            }
+            if let Some(ref prof) = loaded_profile {
+                ex = apply_session_profile(&ex, prof);
+            }
+            let overrides =
+                merge_replay_overrides(p.overrides, p.method, extra_headers, body_override);
+            let req = match overrides {
+                Some(ov) => ReplayRequest::from_exchange_with_overrides(ex, ov),
+                None => ReplayRequest::from_exchange(ex),
+            };
+            let first = client.execute(&req).await?;
+            if p.follow_redirects {
+                follow_redirects(&client, first, 10).await?
+            } else {
+                first
+            }
+        } else if let Some(ref url_str) = p.url {
+            let parsed = parse_http_url(url_str)?;
+            let mut ex = HttpExchange {
+                id: 0,
+                timestamp_ms: Utc::now().timestamp_millis(),
+                scheme: parsed.scheme,
+                host: p.host.unwrap_or(parsed.host),
+                port: p.port.unwrap_or(parsed.port),
+                method: p.method.unwrap_or_else(|| "GET".to_string()),
+                path: parsed.path,
+                query: parsed.query,
+                http_version: "HTTP/1.1".to_string(),
+                req_headers: extra_headers,
+                req_body: body_override.unwrap_or_default(),
+                status: None,
+                res_headers: Vec::new(),
+                res_body: Vec::new(),
+                duration_ms: 0,
+                content_type: None,
+                tags: Vec::new(),
+                note: None,
+                source: "replay".to_string(),
+            };
+            if let Some(tls) = p.use_tls {
+                ex.scheme = if tls { "https" } else { "http" }.to_string();
+            }
+            if let Some(ref prof) = loaded_profile {
+                ex = apply_session_profile(&ex, prof);
             }
             let req = match p.overrides {
                 Some(ov) => ReplayRequest::from_exchange_with_overrides(ex, ov),
                 None => ReplayRequest::from_exchange(ex),
             };
-            client.execute(&req).await?
+            let first = client.execute(&req).await?;
+            if p.follow_redirects {
+                follow_redirects(&client, first, 10).await?
+            } else {
+                first
+            }
         } else {
             return Err(LooperError::InvalidInput(
-                "replay requires either 'id' or 'raw_http1'".to_string(),
+                "replay requires one of 'url', 'id', or 'raw'/'raw_http1'. Simplest call: {\"url\":\"https://api.example.com/v1/me\",\"method\":\"GET\",\"record\":true}".to_string(),
             ));
         };
 
-        if p.save {
+        if should_save {
             let saved_id = self.store.insert_exchange(&replayed)?;
             replayed.id = saved_id;
         }
 
         Ok(json!({
-            "saved": p.save,
+            "saved": should_save,
             "exchange": build_inspect_json(&replayed, &[], true, DEFAULT_MAX_BODY_BYTES),
         }))
     }
@@ -449,6 +693,8 @@ impl DaemonState {
             #[serde(alias = "id_b")]
             candidate_id: Option<i64>,
             profiles: Option<Vec<String>>,
+            #[serde(default)]
+            ignore_headers: Vec<String>,
             #[serde(default)]
             accept_invalid_certs: bool,
         }
@@ -463,7 +709,8 @@ impl DaemonState {
                 .store
                 .get_exchange(candidate_id)?
                 .ok_or_else(|| LooperError::Store(format!("exchange {candidate_id} not found")))?;
-            let diff = diff_exchanges(&baseline, &candidate);
+            let mut diff = diff_exchanges(&baseline, &candidate);
+            filter_ignored_headers(&mut diff, &p.ignore_headers);
             return Ok(json!({
                 "mode": "pair",
                 "baseline_id": p.baseline_id,
@@ -481,7 +728,10 @@ impl DaemonState {
                 profiles.push(prof);
             }
             let client = ReplayClient::new(p.accept_invalid_certs);
-            let report = run_auth_matrix(&client, &baseline, &profiles).await?;
+            let mut report = run_auth_matrix(&client, &baseline, &profiles).await?;
+            for entry in &mut report.entries {
+                filter_ignored_headers(&mut entry.diff, &p.ignore_headers);
+            }
             return Ok(json!({
                 "mode": "auth_matrix",
                 "baseline_id": p.baseline_id,
@@ -595,6 +845,7 @@ impl DaemonState {
                 #[derive(Deserialize)]
                 struct P {
                     id: i64,
+                    #[serde(alias = "value")]
                     tag: String,
                 }
                 let p: P = parse_params(params)?;
@@ -605,6 +856,7 @@ impl DaemonState {
                 #[derive(Deserialize)]
                 struct P {
                     id: i64,
+                    #[serde(alias = "value")]
                     note: Option<String>,
                 }
                 let p: P = parse_params(params)?;
@@ -619,14 +871,39 @@ impl DaemonState {
                     description: Option<String>,
                     #[serde(default, alias = "headers")]
                     set_headers: BTreeMap<String, String>,
+                    #[serde(default)]
+                    cookies: BTreeMap<String, String>,
                     #[serde(default, alias = "strip_headers")]
                     remove_headers: Vec<String>,
                 }
-                let input: ProfileInput = if let Some(nested) = params.get("profile") {
+                let mut input: ProfileInput = if let Some(nested) = params.get("profile") {
                     parse_params(nested.clone())?
                 } else {
                     parse_params(params)?
                 };
+                if !input.cookies.is_empty() {
+                    let cookie_str = input
+                        .cookies
+                        .iter()
+                        .map(|(k, v)| format!("{k}={v}"))
+                        .collect::<Vec<_>>()
+                        .join("; ");
+                    if let Some((existing_key, existing_val)) = input
+                        .set_headers
+                        .iter()
+                        .find(|(k, _)| k.eq_ignore_ascii_case("cookie"))
+                        .map(|(k, v)| (k.clone(), v.clone()))
+                    {
+                        let merged = if existing_val.trim().is_empty() {
+                            cookie_str
+                        } else {
+                            format!("{existing_val}; {cookie_str}")
+                        };
+                        input.set_headers.insert(existing_key, merged);
+                    } else {
+                        input.set_headers.insert("Cookie".to_string(), cookie_str);
+                    }
+                }
                 let profile = SessionProfile {
                     name: input.name,
                     description: input.description,
@@ -649,7 +926,66 @@ impl DaemonState {
                 let deleted = self.store.delete_session(&p.name)?;
                 Ok(json!({ "deleted": deleted, "name": p.name }))
             }
-            "list_findings" => {
+            "finding_add" | "add_finding" => {
+                #[derive(Deserialize)]
+                struct P {
+                    #[serde(alias = "id")]
+                    exchange_id: Option<i64>,
+                    #[serde(alias = "name")]
+                    title: String,
+                    #[serde(default)]
+                    category: Option<String>,
+                    #[serde(default)]
+                    severity: Option<String>,
+                    #[serde(default, alias = "value", alias = "description")]
+                    detail: Option<String>,
+                    host: Option<String>,
+                    path: Option<String>,
+                }
+                let p: P = parse_params(params)?;
+                let severity = match p
+                    .severity
+                    .as_deref()
+                    .unwrap_or("info")
+                    .to_ascii_lowercase()
+                    .as_str()
+                {
+                    "info" => Severity::Info,
+                    "low" => Severity::Low,
+                    "medium" => Severity::Medium,
+                    "high" => Severity::High,
+                    "critical" => Severity::Critical,
+                    other => {
+                        return Err(LooperError::InvalidInput(format!(
+                            "invalid severity '{other}' (expected info|low|medium|high|critical)"
+                        )))
+                    }
+                };
+                let (auto_host, auto_path) = if let Some(ex_id) = p.exchange_id {
+                    if let Some(ex) = self.store.get_exchange(ex_id)? {
+                        (Some(ex.host), Some(ex.path))
+                    } else {
+                        (None, None)
+                    }
+                } else {
+                    (None, None)
+                };
+                let mut finding = Finding {
+                    id: 0,
+                    timestamp_ms: Utc::now().timestamp_millis(),
+                    exchange_id: p.exchange_id,
+                    title: p.title,
+                    category: p.category.unwrap_or_else(|| "manual".to_string()),
+                    severity,
+                    detail: p.detail.unwrap_or_default(),
+                    host: p.host.or(auto_host),
+                    path: p.path.or(auto_path),
+                };
+                let id = self.store.insert_finding(&finding)?;
+                finding.id = id;
+                Ok(json!({ "ok": true, "id": id, "finding": finding }))
+            }
+            "list_findings" | "finding_list" => {
                 let findings = self.store.list_findings()?;
                 Ok(json!({ "findings": findings }))
             }
@@ -676,10 +1012,14 @@ impl DaemonState {
                 #[derive(Default, Deserialize)]
                 struct P {
                     path: Option<String>,
+                    host: Option<String>,
                     #[serde(default)]
                     filter: HistoryFilter,
                 }
-                let p: P = parse_params(params)?;
+                let mut p: P = parse_params(params)?;
+                if p.filter.host.is_none() {
+                    p.filter.host = p.host;
+                }
                 let har = self.store.export_har(&p.filter)?;
                 if let Some(path) = p.path {
                     std::fs::write(&path, &har)?;
@@ -758,10 +1098,14 @@ impl DaemonState {
                 #[derive(Default, Deserialize)]
                 struct P {
                     path: Option<String>,
+                    host: Option<String>,
                     #[serde(default)]
                     filter: HistoryFilter,
                 }
-                let p: P = parse_params(params)?;
+                let mut p: P = parse_params(params)?;
+                if p.filter.host.is_none() {
+                    p.filter.host = p.host;
+                }
                 let summaries = self.store.query_history(&p.filter)?;
                 let mut exchanges = Vec::with_capacity(summaries.len());
                 for s in summaries {
@@ -873,6 +1217,17 @@ pub fn build_inspect_json(
     decode: bool,
     max_body_bytes: usize,
 ) -> Value {
+    build_inspect_json_opts(ex, ws_messages, decode, decode, decode, max_body_bytes)
+}
+
+pub fn build_inspect_json_opts(
+    ex: &HttpExchange,
+    ws_messages: &[looper_core::WsMessage],
+    decode: bool,
+    decode_jwt: bool,
+    decode_graphql: bool,
+    max_body_bytes: usize,
+) -> Value {
     let req_bytes = if decode {
         decompress_body(&ex.req_body, ex.req_header("content-encoding"))
     } else {
@@ -915,30 +1270,30 @@ pub fn build_inspect_json(
         "ws_messages": ws_messages,
     });
 
-    if decode {
-        let jwts = find_jwts_in_exchange(ex);
-        let graphql = parse_graphql_request(ex);
-        let is_sse = ex
-            .content_type
-            .as_deref()
-            .or_else(|| ex.res_header("content-type"))
-            .map(|ct| ct.to_ascii_lowercase().contains("text/event-stream"))
-            .unwrap_or(false);
-        let sse_events = if is_sse {
-            Some(parse_sse_events(&res_bytes))
-        } else {
-            None
-        };
-        if let Some(map) = obj.as_object_mut() {
+    if let Some(map) = obj.as_object_mut() {
+        if decode_jwt {
+            let jwts = find_jwts_in_exchange(ex);
             map.insert(
                 "jwts".to_string(),
                 serde_json::to_value(jwts).unwrap_or(Value::Null),
             );
+        }
+        if decode_graphql {
+            let graphql = parse_graphql_request(ex);
             map.insert(
                 "graphql".to_string(),
                 serde_json::to_value(graphql).unwrap_or(Value::Null),
             );
-            if let Some(events) = sse_events {
+        }
+        if decode {
+            let is_sse = ex
+                .content_type
+                .as_deref()
+                .or_else(|| ex.res_header("content-type"))
+                .map(|ct| ct.to_ascii_lowercase().contains("text/event-stream"))
+                .unwrap_or(false);
+            if is_sse {
+                let events = parse_sse_events(&res_bytes);
                 map.insert(
                     "sse_events".to_string(),
                     serde_json::to_value(events).unwrap_or(Value::Null),
@@ -969,46 +1324,654 @@ fn preview_body(bytes: &[u8], max_bytes: usize) -> (Value, bool) {
     }
 }
 
-fn parse_raw_http1_request(
-    store: &LooperStore,
-    id: Option<i64>,
-    raw_val: Value,
-) -> Result<ReplayRequest> {
-    if let Some(raw_str) = raw_val.as_str() {
-        let (host, port, use_tls) = if let Some(ex_id) = id {
-            let ex = store
-                .get_exchange(ex_id)?
-                .ok_or_else(|| LooperError::Store(format!("exchange {ex_id} not found")))?;
-            (ex.host, ex.port, ex.scheme.eq_ignore_ascii_case("https"))
+fn parse_string_or_list(val: Value, field: &str) -> Result<Vec<String>> {
+    match val {
+        Value::String(s) => Ok(vec![s]),
+        Value::Array(arr) => {
+            let mut out = Vec::with_capacity(arr.len());
+            for item in arr {
+                match item {
+                    Value::String(s) => out.push(s),
+                    other => {
+                        return Err(LooperError::InvalidInput(format!(
+                            "'{field}' entries must be strings, got {other}"
+                        )))
+                    }
+                }
+            }
+            Ok(out)
+        }
+        other => Err(LooperError::InvalidInput(format!(
+            "'{field}' must be a string or array of strings, got {other}"
+        ))),
+    }
+}
+
+fn build_scope_rule(
+    include: bool,
+    raw_pattern: &str,
+    explicit_path_prefix: Option<String>,
+) -> Result<ScopeRule> {
+    let trimmed = raw_pattern.trim();
+    if trimmed.is_empty() {
+        return Err(LooperError::InvalidInput(
+            "scope rule pattern must not be empty".to_string(),
+        ));
+    }
+    let (host_pattern, derived_path) = if trimmed.contains("://") {
+        let parsed = Url::parse(trimmed).map_err(|e| {
+            LooperError::InvalidInput(format!("invalid scope URL pattern '{trimmed}': {e}"))
+        })?;
+        let host = parsed.host_str().ok_or_else(|| {
+            LooperError::InvalidInput(format!("scope URL pattern '{trimmed}' missing host"))
+        })?;
+        let path = parsed.path();
+        let path_prefix = if !path.is_empty() && path != "/" {
+            Some(path.to_string())
         } else {
-            return Err(LooperError::InvalidInput(
-                "raw_http1 as string requires 'id' (or pass an object with host/port/use_tls/raw)"
-                    .to_string(),
-            ));
+            None
         };
-        return Ok(ReplayRequest::raw_http1(
-            host,
-            port,
-            use_tls,
-            raw_str.as_bytes().to_vec(),
+        (host.to_string(), path_prefix)
+    } else if let Some((host, rest)) = trimmed.split_once('/') {
+        let host = host.trim();
+        if host.is_empty() {
+            return Err(LooperError::InvalidInput(format!(
+                "scope pattern '{trimmed}' missing host"
+            )));
+        }
+        let path_prefix = if rest.is_empty() {
+            None
+        } else {
+            Some(format!("/{rest}"))
+        };
+        (host.to_string(), path_prefix)
+    } else {
+        (trimmed.to_string(), None)
+    };
+
+    Ok(ScopeRule {
+        include,
+        host_pattern,
+        path_prefix: explicit_path_prefix.or(derived_path),
+    })
+}
+
+fn parse_scope_rule_value(val: Value) -> Result<ScopeRule> {
+    if let Value::String(s) = val {
+        return build_scope_rule(true, &s, None);
+    }
+
+    #[derive(Debug, Deserialize)]
+    struct ScopeRuleInput {
+        include: Option<bool>,
+        action: Option<String>,
+        host_pattern: Option<String>,
+        pattern: Option<String>,
+        host: Option<String>,
+        path_prefix: Option<String>,
+    }
+
+    let r: ScopeRuleInput = serde_json::from_value(val)?;
+    let include = match (r.include, r.action.as_deref()) {
+        (Some(inc), _) => inc,
+        (None, Some(act)) => match act.to_ascii_lowercase().as_str() {
+            "include" | "allow" => true,
+            "exclude" | "deny" => false,
+            other => {
+                return Err(LooperError::InvalidInput(format!(
+                    "invalid scope rule action '{other}' (expected include|exclude)"
+                )))
+            }
+        },
+        (None, None) => {
+            return Err(LooperError::InvalidInput(
+                "scope rule requires 'include' (bool) or 'action' ('include'|'exclude')"
+                    .to_string(),
+            ))
+        }
+    };
+
+    let raw_pattern = r.host_pattern.or(r.pattern).or(r.host).ok_or_else(|| {
+        LooperError::InvalidInput(
+            "scope rule requires 'host_pattern', 'pattern', or 'host'".to_string(),
+        )
+    })?;
+
+    build_scope_rule(include, &raw_pattern, r.path_prefix)
+}
+
+fn parse_headers_value(val: Value) -> Result<Vec<HeaderPair>> {
+    match val {
+        Value::Object(map) => {
+            let mut out = Vec::with_capacity(map.len());
+            for (k, v) in map {
+                let val_str = match v {
+                    Value::String(s) => s,
+                    Value::Null => String::new(),
+                    other => other.to_string(),
+                };
+                out.push(HeaderPair::new(k, val_str));
+            }
+            Ok(out)
+        }
+        Value::Array(arr) => {
+            let mut out = Vec::with_capacity(arr.len());
+            for item in arr {
+                match item {
+                    Value::String(s) => {
+                        let (k, v) = s.split_once(':').ok_or_else(|| {
+                            LooperError::InvalidInput(format!(
+                                "header string '{s}' must be in 'Name: Value' format"
+                            ))
+                        })?;
+                        out.push(HeaderPair::new(k.trim(), v.trim()));
+                    }
+                    other => {
+                        let hp: HeaderPair = serde_json::from_value(other)?;
+                        out.push(hp);
+                    }
+                }
+            }
+            Ok(out)
+        }
+        other => Err(LooperError::InvalidInput(format!(
+            "headers must be an object, array of 'Name: Value' strings, or array of {{name, value}}, got {other}"
+        ))),
+    }
+}
+
+struct ParsedHttpUrl {
+    scheme: String,
+    host: String,
+    port: u16,
+    path: String,
+    query: Option<String>,
+}
+
+fn parse_http_url(url_str: &str) -> Result<ParsedHttpUrl> {
+    let parsed = Url::parse(url_str)
+        .map_err(|e| LooperError::InvalidInput(format!("invalid url '{url_str}': {e}")))?;
+    let scheme = parsed.scheme().to_ascii_lowercase();
+    if scheme != "http" && scheme != "https" {
+        return Err(LooperError::InvalidInput(format!(
+            "unsupported URL scheme '{scheme}' (expected http or https)"
+        )));
+    }
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| LooperError::InvalidInput(format!("url '{url_str}' missing host")))?
+        .to_string();
+    let port = parsed
+        .port_or_known_default()
+        .unwrap_or(if scheme == "https" { 443 } else { 80 });
+    let path = if parsed.path().is_empty() {
+        "/".to_string()
+    } else {
+        parsed.path().to_string()
+    };
+    let query = parsed.query().map(str::to_string);
+    Ok(ParsedHttpUrl {
+        scheme,
+        host,
+        port,
+        path,
+        query,
+    })
+}
+
+fn pick_raw_input<const N: usize>(candidates: [Option<Value>; N]) -> Option<Value> {
+    let is_non_empty = |v: &Value| match v {
+        Value::Null => false,
+        Value::String(s) => !s.trim().is_empty(),
+        _ => true,
+    };
+    let mut fallback = None;
+    for cand in candidates.into_iter().flatten() {
+        if is_non_empty(&cand) {
+            return Some(cand);
+        }
+        if fallback.is_none() {
+            fallback = Some(cand);
+        }
+    }
+    fallback
+}
+
+fn has_bare_lf(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b'\n' && (i == 0 || bytes[i - 1] != b'\r') {
+            return true;
+        }
+    }
+    false
+}
+
+fn normalize_raw_http1_crlf(raw: &str) -> String {
+    let crlf_sep = raw.find("\r\n\r\n");
+    let lf_sep = raw.find("\n\n");
+
+    let (head, body, sep_was_crlf) = match (crlf_sep, lf_sep) {
+        (Some(c), Some(l)) if c <= l => (&raw[..c], &raw[c + 4..], true),
+        (Some(_), Some(l)) => (&raw[..l], &raw[l + 2..], false),
+        (Some(c), None) => (&raw[..c], &raw[c + 4..], true),
+        (None, Some(l)) => (&raw[..l], &raw[l + 2..], false),
+        (None, None) => (raw.trim_end_matches(&['\r', '\n'][..]), "", false),
+    };
+
+    if sep_was_crlf && !has_bare_lf(head) {
+        return raw.to_string();
+    }
+
+    let norm_head = head.replace("\r\n", "\n").replace('\n', "\r\n");
+    format!("{norm_head}\r\n\r\n{body}")
+}
+
+fn upsert_raw_header(header_lines: &mut Vec<String>, name: &str, value: &str) {
+    let mut replaced = false;
+    let mut i = 0;
+    while i < header_lines.len() {
+        let matches = header_lines[i]
+            .split_once(':')
+            .is_some_and(|(k, _)| k.trim().eq_ignore_ascii_case(name));
+        if matches {
+            if !replaced {
+                header_lines[i] = format!("{name}: {value}");
+                replaced = true;
+                i += 1;
+            } else {
+                header_lines.remove(i);
+            }
+        } else {
+            i += 1;
+        }
+    }
+    if !replaced {
+        header_lines.push(format!("{name}: {value}"));
+    }
+}
+
+fn apply_headers_and_profile_to_raw(
+    raw: &mut String,
+    extra_headers: &[HeaderPair],
+    profile: Option<&SessionProfile>,
+) {
+    if extra_headers.is_empty() && profile.is_none() {
+        return;
+    }
+    let Some(sep_idx) = raw.find("\r\n\r\n") else {
+        return;
+    };
+    let head = &raw[..sep_idx];
+    let body = raw[sep_idx + 4..].to_string();
+    let mut lines = head.split("\r\n");
+    let Some(req_line) = lines.next().map(str::to_string) else {
+        return;
+    };
+    let mut header_lines: Vec<String> = lines
+        .filter(|l| !l.is_empty())
+        .map(str::to_string)
+        .collect();
+
+    for h in extra_headers {
+        upsert_raw_header(&mut header_lines, &h.name, &h.value);
+    }
+    if let Some(prof) = profile {
+        if !prof.remove_headers.is_empty() {
+            header_lines.retain(|line| {
+                !line.split_once(':').is_some_and(|(k, _)| {
+                    prof.remove_headers
+                        .iter()
+                        .any(|rem| k.trim().eq_ignore_ascii_case(rem))
+                })
+            });
+        }
+        for (name, value) in &prof.set_headers {
+            upsert_raw_header(&mut header_lines, name, value);
+        }
+    }
+
+    let mut rebuilt = req_line;
+    for hl in header_lines {
+        rebuilt.push_str("\r\n");
+        rebuilt.push_str(&hl);
+    }
+    rebuilt.push_str("\r\n\r\n");
+    rebuilt.push_str(&body);
+    *raw = rebuilt;
+}
+
+fn parse_host_header_value(raw_val: &str) -> (Option<String>, Option<u16>) {
+    let v = raw_val.trim();
+    if v.is_empty() {
+        return (None, None);
+    }
+    if let Some(rest) = v.strip_prefix('[') {
+        if let Some((host, after)) = rest.split_once(']') {
+            let port = after
+                .strip_prefix(':')
+                .and_then(|p| p.trim().parse::<u16>().ok());
+            return (Some(host.to_string()), port);
+        }
+    }
+    if let Some((h, p)) = v.rsplit_once(':') {
+        if let Ok(port) = p.trim().parse::<u16>() {
+            let host = h.trim();
+            if !host.is_empty() {
+                return (Some(host.to_string()), Some(port));
+            }
+        }
+    }
+    (Some(v.to_string()), None)
+}
+
+fn extract_host_port_from_raw(raw: &str) -> (Option<String>, Option<u16>) {
+    let head = match raw.find("\r\n\r\n") {
+        Some(idx) => &raw[..idx],
+        None => raw,
+    };
+    for line in head.split("\r\n").skip(1) {
+        if let Some((name, val)) = line.split_once(':') {
+            if name.trim().eq_ignore_ascii_case("host") {
+                return parse_host_header_value(val);
+            }
+        }
+    }
+    (None, None)
+}
+
+fn extract_request_line_url(raw: &str) -> Option<ParsedHttpUrl> {
+    let first_line = raw.split("\r\n").next()?;
+    let target = first_line.split_whitespace().nth(1)?;
+    if target.starts_with("http://") || target.starts_with("https://") {
+        parse_http_url(target).ok()
+    } else {
+        None
+    }
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    let h = host.trim().to_ascii_lowercase();
+    h == "127.0.0.1" || h == "localhost" || h == "::1"
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_raw_replay_request(
+    store: &LooperStore,
+    raw_val: Value,
+    id: Option<i64>,
+    url: Option<&str>,
+    explicit_host: Option<&str>,
+    explicit_port: Option<u16>,
+    explicit_tls: Option<bool>,
+    extra_headers: &[HeaderPair],
+    profile: Option<&SessionProfile>,
+) -> Result<ReplayRequest> {
+    #[derive(Debug, Deserialize)]
+    struct RawObjInput {
+        host: Option<String>,
+        port: Option<u16>,
+        use_tls: Option<bool>,
+        raw: String,
+    }
+
+    let (obj_host, obj_port, obj_tls, raw_str) = match raw_val {
+        Value::String(s) => {
+            if s.trim_start().starts_with('{') {
+                if let Ok(obj) = serde_json::from_str::<RawObjInput>(&s) {
+                    (obj.host, obj.port, obj.use_tls, obj.raw)
+                } else {
+                    (None, None, None, s)
+                }
+            } else {
+                (None, None, None, s)
+            }
+        }
+        Value::Object(_) => {
+            let obj: RawObjInput = serde_json::from_value(raw_val)?;
+            (obj.host, obj.port, obj.use_tls, obj.raw)
+        }
+        other => {
+            return Err(LooperError::InvalidInput(format!(
+                "raw/raw_http1 must be a string or {{host,port,use_tls,raw}} object, got {other}"
+            )))
+        }
+    };
+
+    if raw_str.trim().is_empty() {
+        return Err(LooperError::InvalidInput(
+            "raw HTTP/1.1 request must not be empty".to_string(),
         ));
     }
 
-    #[derive(Deserialize)]
-    struct RawObj {
-        host: String,
-        port: u16,
-        #[serde(default)]
-        use_tls: bool,
-        raw: String,
-    }
-    let obj: RawObj = serde_json::from_value(raw_val)?;
+    let mut normalized = normalize_raw_http1_crlf(&raw_str);
+    apply_headers_and_profile_to_raw(&mut normalized, extra_headers, profile);
+
+    let url_parsed = match url {
+        Some(u) => Some(parse_http_url(u)?),
+        None => None,
+    };
+    let need_ex_lookup =
+        id.is_some() && (obj_host.is_none() || obj_port.is_none() || obj_tls.is_none());
+    let ex_target = if need_ex_lookup {
+        if let Some(ex_id) = id {
+            let ex = store
+                .get_exchange(ex_id)?
+                .ok_or_else(|| LooperError::Store(format!("exchange {ex_id} not found")))?;
+            Some((ex.host, ex.port, ex.scheme.eq_ignore_ascii_case("https")))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let reqline_url = extract_request_line_url(&normalized);
+    let (hdr_host, hdr_port) = extract_host_port_from_raw(&normalized);
+    let (extra_hdr_host, extra_hdr_port) = extra_headers
+        .iter()
+        .find(|h| h.name.eq_ignore_ascii_case("host"))
+        .map(|h| parse_host_header_value(&h.value))
+        .unwrap_or((None, None));
+
+    let host = obj_host
+        .or_else(|| explicit_host.map(str::to_string))
+        .or_else(|| url_parsed.as_ref().map(|u| u.host.clone()))
+        .or_else(|| ex_target.as_ref().map(|(h, _, _)| h.clone()))
+        .or_else(|| reqline_url.as_ref().map(|u| u.host.clone()))
+        .or(hdr_host.clone())
+        .or(extra_hdr_host)
+        .ok_or_else(|| {
+            LooperError::InvalidInput(
+                "could not determine target host. Pass 'url', 'host', 'id', or a 'Host:' header. Simplest call: {\"url\":\"https://api.example.com/v1/me\",\"record\":true}".to_string(),
+            )
+        })?;
+
+    let port_opt = obj_port
+        .or(explicit_port)
+        .or_else(|| url_parsed.as_ref().map(|u| u.port))
+        .or_else(|| ex_target.as_ref().map(|(_, p, _)| *p))
+        .or_else(|| reqline_url.as_ref().map(|u| u.port))
+        .or(hdr_port)
+        .or(extra_hdr_port);
+
+    let tls_opt = obj_tls
+        .or(explicit_tls)
+        .or_else(|| url_parsed.as_ref().map(|u| u.scheme == "https"))
+        .or_else(|| ex_target.as_ref().map(|(_, _, tls)| *tls))
+        .or_else(|| reqline_url.as_ref().map(|u| u.scheme == "https"));
+
+    let (port, use_tls) = match (port_opt, tls_opt) {
+        (Some(p), Some(tls)) => (p, tls),
+        (None, Some(tls)) => (if tls { 443 } else { 80 }, tls),
+        (Some(80), None) => (80, false),
+        (Some(443), None) => (443, true),
+        (Some(p), None) => (p, !is_loopback_host(&host)),
+        (None, None) => (443, true),
+    };
+
+    ensure_raw_host_and_content_length(&mut normalized, &host, port, use_tls, hdr_host.is_some());
+
     Ok(ReplayRequest::raw_http1(
-        obj.host,
-        obj.port,
-        obj.use_tls,
-        obj.raw.into_bytes(),
+        host,
+        port,
+        use_tls,
+        normalized.into_bytes(),
     ))
+}
+
+fn ensure_raw_host_and_content_length(
+    raw: &mut String,
+    host: &str,
+    port: u16,
+    use_tls: bool,
+    has_host_header: bool,
+) {
+    let Some(sep_idx) = raw.find("\r\n\r\n") else {
+        return;
+    };
+    let head = &raw[..sep_idx];
+    let body_len = raw.len() - (sep_idx + 4);
+    let has_framing = head.split("\r\n").skip(1).any(|line| {
+        line.split_once(':').is_some_and(|(k, _)| {
+            let k = k.trim();
+            k.eq_ignore_ascii_case("content-length") || k.eq_ignore_ascii_case("transfer-encoding")
+        })
+    });
+    let need_host = !has_host_header;
+    let need_cl = body_len > 0 && !has_framing;
+    if !need_host && !need_cl {
+        return;
+    }
+
+    let mut insert = String::new();
+    if need_host {
+        let default_port = (!use_tls && port == 80) || (use_tls && port == 443);
+        let host_val = if default_port {
+            host.to_string()
+        } else {
+            format!("{host}:{port}")
+        };
+        insert.push_str(&format!("\r\nHost: {host_val}"));
+    }
+    if need_cl {
+        insert.push_str(&format!("\r\nContent-Length: {body_len}"));
+    }
+    raw.insert_str(sep_idx, &insert);
+}
+
+fn merge_replay_overrides(
+    overrides: Option<ReplayOverrides>,
+    method: Option<String>,
+    extra_headers: Vec<HeaderPair>,
+    body_override: Option<Vec<u8>>,
+) -> Option<ReplayOverrides> {
+    if overrides.is_none()
+        && method.is_none()
+        && extra_headers.is_empty()
+        && body_override.is_none()
+    {
+        return None;
+    }
+    let mut ov = overrides.unwrap_or_default();
+    if let Some(m) = method {
+        ov.method = Some(m);
+    }
+    for h in extra_headers {
+        ov.set_headers.insert(h.name, h.value);
+    }
+    if let Some(b) = body_override {
+        ov.body = Some(b);
+    }
+    Some(ov)
+}
+
+async fn follow_redirects(
+    client: &ReplayClient,
+    first: HttpExchange,
+    max_hops: usize,
+) -> Result<HttpExchange> {
+    let mut current = first;
+    for _ in 0..max_hops {
+        let Some(status) = current.status else {
+            break;
+        };
+        if !matches!(status, 301 | 302 | 303 | 307 | 308) {
+            break;
+        }
+        let Some(location) = current.res_header("location").map(str::to_string) else {
+            break;
+        };
+        let base_url = Url::parse(&current.full_url())
+            .map_err(|e| LooperError::Replay(format!("invalid redirect base url: {e}")))?;
+        let target_url = base_url.join(&location).map_err(|e| {
+            LooperError::Replay(format!("invalid redirect Location '{location}': {e}"))
+        })?;
+        let parsed = parse_http_url(target_url.as_str())?;
+        let same_origin = parsed.scheme.eq_ignore_ascii_case(&current.scheme)
+            && parsed.host.eq_ignore_ascii_case(&current.host)
+            && parsed.port == current.port;
+
+        let switch_to_get = status == 303
+            || (matches!(status, 301 | 302) && current.method.eq_ignore_ascii_case("POST"));
+
+        let mut next_headers = current.req_headers.clone();
+        next_headers.retain(|h| !h.name.eq_ignore_ascii_case("host"));
+        if !same_origin {
+            next_headers.retain(|h| {
+                !h.name.eq_ignore_ascii_case("authorization")
+                    && !h.name.eq_ignore_ascii_case("cookie")
+            });
+        }
+        let (next_method, next_body) = if switch_to_get {
+            next_headers.retain(|h| {
+                !h.name.eq_ignore_ascii_case("content-length")
+                    && !h.name.eq_ignore_ascii_case("content-type")
+            });
+            ("GET".to_string(), Vec::new())
+        } else {
+            (current.method.clone(), current.req_body.clone())
+        };
+
+        let next_ex = HttpExchange {
+            id: 0,
+            timestamp_ms: Utc::now().timestamp_millis(),
+            scheme: parsed.scheme,
+            host: parsed.host,
+            port: parsed.port,
+            method: next_method,
+            path: parsed.path,
+            query: parsed.query,
+            http_version: "HTTP/1.1".to_string(),
+            req_headers: next_headers,
+            req_body: next_body,
+            status: None,
+            res_headers: Vec::new(),
+            res_body: Vec::new(),
+            duration_ms: 0,
+            content_type: None,
+            tags: Vec::new(),
+            note: None,
+            source: "replay".to_string(),
+        };
+        current = client
+            .execute(&ReplayRequest::from_exchange(next_ex))
+            .await?;
+    }
+    Ok(current)
+}
+
+fn filter_ignored_headers(diff: &mut ExchangeDiff, ignore_headers: &[String]) {
+    if ignore_headers.is_empty() {
+        return;
+    }
+    let is_ignored = |name: &str| {
+        ignore_headers
+            .iter()
+            .any(|ig| name.eq_ignore_ascii_case(ig))
+    };
+    diff.headers.added.retain(|h| !is_ignored(&h.name));
+    diff.headers.removed.retain(|h| !is_ignored(&h.name));
+    diff.headers.changed.retain(|h| !is_ignored(&h.name));
 }
 
 fn parse_params<T: serde::de::DeserializeOwned>(params: Value) -> Result<T> {
@@ -1402,6 +2365,561 @@ mod tests {
             .await;
         assert!(resp.ok);
 
+        let _ = std::fs::remove_dir_all(&ca_dir);
+    }
+
+    #[tokio::test]
+    async fn proxy_set_scope_accepts_all_ergonomic_shapes() {
+        let store = Arc::new(LooperStore::open_in_memory().unwrap());
+        let ca_dir = std::env::temp_dir().join(format!(
+            "mashbox-looper-serve-scope-ca-{}",
+            std::process::id()
+        ));
+        let mut daemon = DaemonState::new(Arc::clone(&store), ca_dir.clone());
+
+        // Shape 1: Josh's failing call #1: rules with action + pattern
+        let resp = daemon
+            .handle_request(RpcRequest {
+                id: json!(1),
+                op: "proxy_set_scope".to_string(),
+                params: json!({
+                    "rules": [
+                        {"action": "include", "pattern": "hpanel.hostinger.com"},
+                        {"action": "exclude", "pattern": "*.sentry.io"}
+                    ]
+                }),
+            })
+            .await;
+        assert!(resp.ok, "set_scope action+pattern failed: {:?}", resp.error);
+        let rules = store.load_scope_rules().unwrap();
+        assert_eq!(rules.len(), 2);
+        assert!(rules[0].include);
+        assert_eq!(rules[0].host_pattern, "hpanel.hostinger.com");
+        assert!(!rules[1].include);
+        assert_eq!(rules[1].host_pattern, "*.sentry.io");
+        assert!(is_in_scope(&rules, "hpanel.hostinger.com", "/api"));
+        assert!(!is_in_scope(&rules, "o1.ingest.sentry.io", "/api"));
+
+        // Shape 2: include / exclude arrays
+        let resp = daemon
+            .handle_request(RpcRequest {
+                id: json!(2),
+                op: "proxy_set_scope".to_string(),
+                params: json!({
+                    "include": ["api.example.com", "*.hostinger.com/api"],
+                    "exclude": ["cdn.hostinger.com"]
+                }),
+            })
+            .await;
+        assert!(
+            resp.ok,
+            "set_scope include/exclude failed: {:?}",
+            resp.error
+        );
+        let rules = store.load_scope_rules().unwrap();
+        assert_eq!(rules.len(), 3);
+        assert!(rules[0].include && rules[0].host_pattern == "api.example.com");
+        assert!(
+            rules[1].include
+                && rules[1].host_pattern == "*.hostinger.com"
+                && rules[1].path_prefix.as_deref() == Some("/api")
+        );
+        assert!(!rules[2].include && rules[2].host_pattern == "cdn.hostinger.com");
+        assert!(is_in_scope(&rules, "hpanel.hostinger.com", "/api/v1"));
+        assert!(!is_in_scope(&rules, "cdn.hostinger.com", "/api/v1"));
+
+        // Shape 3: rules with include:bool + pattern
+        let resp = daemon
+            .handle_request(RpcRequest {
+                id: json!(3),
+                op: "proxy_set_scope".to_string(),
+                params: json!({
+                    "rules": [
+                        {"include": true, "pattern": "hpanel.hostinger.com"},
+                        {"include": false, "pattern": "*.sentry.io"}
+                    ]
+                }),
+            })
+            .await;
+        assert!(
+            resp.ok,
+            "set_scope include:bool+pattern failed: {:?}",
+            resp.error
+        );
+        assert_eq!(store.load_scope_rules().unwrap().len(), 2);
+
+        // Shape 4: single string include / exclude
+        let resp = daemon
+            .handle_request(RpcRequest {
+                id: json!(4),
+                op: "proxy_set_scope".to_string(),
+                params: json!({
+                    "include": "hpanel.hostinger.com",
+                    "exclude": "*.sentry.io"
+                }),
+            })
+            .await;
+        assert!(resp.ok, "set_scope single strings failed: {:?}", resp.error);
+        assert_eq!(store.load_scope_rules().unwrap().len(), 2);
+
+        let _ = std::fs::remove_dir_all(&ca_dir);
+    }
+
+    #[test]
+    fn raw_http1_target_resolution_and_crlf_normalization() {
+        let store = LooperStore::open_in_memory().unwrap();
+
+        // Default Host: hpanel.hostinger.com -> port 443, use_tls = true
+        let req = build_raw_replay_request(
+            &store,
+            json!(
+                "GET /api/v1 HTTP/1.1\r\nHost: hpanel.hostinger.com\r\nConnection: close\r\n\r\n"
+            ),
+            None,
+            None,
+            None,
+            None,
+            None,
+            &[],
+            None,
+        )
+        .unwrap();
+        match req {
+            ReplayRequest::RawHttp1 {
+                host,
+                port,
+                use_tls,
+                raw_bytes,
+            } => {
+                assert_eq!(host, "hpanel.hostinger.com");
+                assert_eq!(port, 443);
+                assert!(use_tls);
+                assert_eq!(
+                    raw_bytes,
+                    b"GET /api/v1 HTTP/1.1\r\nHost: hpanel.hostinger.com\r\nConnection: close\r\n\r\n"
+                );
+            }
+            _ => panic!("expected RawHttp1"),
+        }
+
+        // Bare LF normalized to CRLF + Host: example.com:80 -> port 80, use_tls = false
+        let req = build_raw_replay_request(
+            &store,
+            json!("GET /test HTTP/1.1\nHost: example.com:80\nConnection: close\n\n"),
+            None,
+            None,
+            None,
+            None,
+            None,
+            &[],
+            None,
+        )
+        .unwrap();
+        match req {
+            ReplayRequest::RawHttp1 {
+                host,
+                port,
+                use_tls,
+                raw_bytes,
+            } => {
+                assert_eq!(host, "example.com");
+                assert_eq!(port, 80);
+                assert!(!use_tls);
+                assert_eq!(
+                    raw_bytes,
+                    b"GET /test HTTP/1.1\r\nHost: example.com:80\r\nConnection: close\r\n\r\n"
+                );
+            }
+            _ => panic!("expected RawHttp1"),
+        }
+
+        // JSON-encoded object string (Josh call #5)
+        let req = build_raw_replay_request(
+            &store,
+            json!("{\"host\":\"hpanel.hostinger.com\",\"port\":443,\"use_tls\":true,\"raw\":\"GET /api/wh-api/api/v1/websites HTTP/1.1\\r\\nHost: hpanel.hostinger.com\\r\\nConnection: close\\r\\n\\r\\n\"}"),
+            None,
+            None,
+            None,
+            None,
+            None,
+            &[],
+            None,
+        )
+        .unwrap();
+        match req {
+            ReplayRequest::RawHttp1 {
+                host,
+                port,
+                use_tls,
+                ..
+            } => {
+                assert_eq!(host, "hpanel.hostinger.com");
+                assert_eq!(port, 443);
+                assert!(use_tls);
+            }
+            _ => panic!("expected RawHttp1"),
+        }
+    }
+
+    #[tokio::test]
+    async fn replay_handles_all_nine_shapes_over_loopback() {
+        use tokio::io::AsyncReadExt;
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let Ok(n) = sock.read(&mut buf).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    let req_str = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req_str.lines().next().unwrap_or("");
+                    let mut parts = first_line.split_whitespace();
+                    let method = parts.next().unwrap_or("GET");
+                    let path = parts.next().unwrap_or("/");
+                    let has_crlf = req_str.contains("\r\n\r\n");
+                    let auth = req_str
+                        .lines()
+                        .find_map(|l| {
+                            l.split_once(':').and_then(|(k, v)| {
+                                k.trim()
+                                    .eq_ignore_ascii_case("authorization")
+                                    .then(|| v.trim().to_string())
+                            })
+                        })
+                        .unwrap_or_default();
+
+                    if path == "/redirect" {
+                        let resp = "HTTP/1.1 302 Found\r\nLocation: /final\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                        return;
+                    }
+
+                    let body = serde_json::json!({
+                        "method": method,
+                        "path": path,
+                        "auth": auth,
+                        "crlf": has_crlf
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let store = Arc::new(LooperStore::open_in_memory().unwrap());
+        let ca_dir = std::env::temp_dir().join(format!(
+            "mashbox-looper-serve-replay-ca-{}",
+            std::process::id()
+        ));
+        let mut daemon = DaemonState::new(Arc::clone(&store), ca_dir.clone());
+
+        // Set up `hpanel` profile (with cookies too!)
+        let resp = daemon
+            .handle_request(RpcRequest {
+                id: json!(0),
+                op: "project".to_string(),
+                params: json!({
+                    "action": "profile_set",
+                    "name": "hpanel",
+                    "headers": {"Authorization": "Bearer hpanel-tok"},
+                    "cookies": {"sid": "abc123"}
+                }),
+            })
+            .await;
+        assert!(resp.ok, "profile_set failed: {:?}", resp.error);
+
+        let host_port = format!("127.0.0.1:{}", addr.port());
+
+        // Call #2: structured url + method + headers + follow_redirects:false + record:true
+        let resp = daemon
+            .handle_request(RpcRequest {
+                id: json!(2),
+                op: "replay".to_string(),
+                params: json!({
+                    "method": "GET",
+                    "url": format!("http://{host_port}/api/medusa/platform/v1/stores"),
+                    "headers": {"Accept": "application/json", "User-Agent": "Mashbox-Looper tenancy-audit"},
+                    "follow_redirects": false,
+                    "record": true
+                }),
+            })
+            .await;
+        assert!(resp.ok, "call #2 failed: {:?}", resp.error);
+        let r2 = resp.result.unwrap();
+        assert_eq!(r2["saved"], true);
+        assert_eq!(r2["exchange"]["status"], 200);
+        let saved_id = r2["exchange"]["id"].as_i64().unwrap();
+        assert!(saved_id > 0);
+
+        // Redirect follow check: follow_redirects:false vs true
+        let resp_no_redir = daemon
+            .handle_request(RpcRequest {
+                id: json!(21),
+                op: "replay".to_string(),
+                params: json!({
+                    "url": format!("http://{host_port}/redirect"),
+                    "follow_redirects": false
+                }),
+            })
+            .await;
+        assert!(resp_no_redir.ok);
+        assert_eq!(resp_no_redir.result.unwrap()["exchange"]["status"], 302);
+
+        let resp_redir = daemon
+            .handle_request(RpcRequest {
+                id: json!(22),
+                op: "replay".to_string(),
+                params: json!({
+                    "url": format!("http://{host_port}/redirect"),
+                    "follow_redirects": true
+                }),
+            })
+            .await;
+        assert!(
+            resp_redir.ok,
+            "follow_redirects failed: {:?}",
+            resp_redir.error
+        );
+        assert_eq!(resp_redir.result.unwrap()["exchange"]["path"], "/final");
+
+        // Call #3: raw_http1 string without id
+        let resp = daemon
+            .handle_request(RpcRequest {
+                id: json!(3),
+                op: "replay".to_string(),
+                params: json!({
+                    "raw_http1": format!("GET /api/resources/api/v2/resources HTTP/1.1\r\nHost: {host_port}\r\nAccept: application/json\r\nConnection: close\r\n\r\n"),
+                    "record": true
+                }),
+            })
+            .await;
+        assert!(resp.ok, "call #3 failed: {:?}", resp.error);
+        assert_eq!(resp.result.unwrap()["exchange"]["status"], 200);
+
+        // Call #4: both raw and raw_http1 together
+        let raw4 = format!("GET /api/medusa/platform/v1/stores HTTP/1.1\r\nHost: {host_port}\r\nConnection: close\r\n\r\n");
+        let resp = daemon
+            .handle_request(RpcRequest {
+                id: json!(4),
+                op: "replay".to_string(),
+                params: json!({
+                    "raw": raw4,
+                    "raw_http1": raw4,
+                    "record": true
+                }),
+            })
+            .await;
+        assert!(resp.ok, "call #4 failed: {:?}", resp.error);
+        assert_eq!(resp.result.unwrap()["exchange"]["status"], 200);
+
+        // Call #5: raw as JSON-encoded object string + profile + record
+        let json_encoded_raw = serde_json::json!({
+            "host": "127.0.0.1",
+            "port": addr.port(),
+            "use_tls": false,
+            "raw": format!("GET /api/wh-api/api/v1/websites HTTP/1.1\r\nHost: {host_port}\r\nConnection: close\r\n\r\n")
+        })
+        .to_string();
+        let resp = daemon
+            .handle_request(RpcRequest {
+                id: json!(5),
+                op: "replay".to_string(),
+                params: json!({
+                    "profile": "hpanel",
+                    "record": true,
+                    "raw": json_encoded_raw
+                }),
+            })
+            .await;
+        assert!(resp.ok, "call #5 failed: {:?}", resp.error);
+        let r5 = resp.result.unwrap();
+        assert_eq!(r5["exchange"]["status"], 200);
+        let body5: Value =
+            serde_json::from_str(r5["exchange"]["res_body"]["data"].as_str().unwrap()).unwrap();
+        assert_eq!(body5["auth"], "Bearer hpanel-tok");
+
+        // Call #6: raw with bare LF + headers + profile + record
+        let resp = daemon
+            .handle_request(RpcRequest {
+                id: json!(6),
+                op: "replay".to_string(),
+                params: json!({
+                    "profile": "hpanel",
+                    "record": true,
+                    "raw": format!("GET /api/wh-api/api/v1/websites HTTP/1.1\nHost: {host_port}\nConnection: close\n\n"),
+                    "headers": {"Host": host_port}
+                }),
+            })
+            .await;
+        assert!(resp.ok, "call #6 failed: {:?}", resp.error);
+        let r6 = resp.result.unwrap();
+        let body6: Value =
+            serde_json::from_str(r6["exchange"]["res_body"]["data"].as_str().unwrap()).unwrap();
+        assert_eq!(body6["crlf"], true);
+        assert_eq!(body6["auth"], "Bearer hpanel-tok");
+
+        // Call #7: url + raw_http1 string + profile + record
+        let resp = daemon
+            .handle_request(RpcRequest {
+                id: json!(7),
+                op: "replay".to_string(),
+                params: json!({
+                    "url": format!("http://{host_port}/"),
+                    "raw_http1": format!("GET / HTTP/1.1\r\nHost: {host_port}\r\nConnection: close\r\n\r\n"),
+                    "profile": "hpanel",
+                    "record": true
+                }),
+            })
+            .await;
+        assert!(resp.ok, "call #7 failed: {:?}", resp.error);
+        let r7 = resp.result.unwrap();
+        let body7: Value =
+            serde_json::from_str(r7["exchange"]["res_body"]["data"].as_str().unwrap()).unwrap();
+        assert_eq!(body7["auth"], "Bearer hpanel-tok");
+
+        // Call #8: raw as JSON object + profile + record
+        let resp = daemon
+            .handle_request(RpcRequest {
+                id: json!(8),
+                op: "replay".to_string(),
+                params: json!({
+                    "raw": {
+                        "host": "127.0.0.1",
+                        "port": addr.port(),
+                        "use_tls": false,
+                        "raw": format!("GET /obj-raw HTTP/1.1\r\nHost: {host_port}\r\nConnection: close\r\n\r\n")
+                    },
+                    "profile": "hpanel",
+                    "record": true
+                }),
+            })
+            .await;
+        assert!(resp.ok, "call #8 failed: {:?}", resp.error);
+        let r8 = resp.result.unwrap();
+        let body8: Value =
+            serde_json::from_str(r8["exchange"]["res_body"]["data"].as_str().unwrap()).unwrap();
+        assert_eq!(body8["path"], "/obj-raw");
+        assert_eq!(body8["auth"], "Bearer hpanel-tok");
+
+        // Call #9: raw_http1 as JSON object + profile + record
+        let resp = daemon
+            .handle_request(RpcRequest {
+                id: json!(9),
+                op: "replay".to_string(),
+                params: json!({
+                    "raw_http1": {
+                        "host": "127.0.0.1",
+                        "port": addr.port(),
+                        "use_tls": false,
+                        "raw": format!("GET /obj-raw-http1 HTTP/1.1\r\nHost: {host_port}\r\nConnection: close\r\n\r\n")
+                    },
+                    "profile": "hpanel",
+                    "record": true
+                }),
+            })
+            .await;
+        assert!(resp.ok, "call #9 failed: {:?}", resp.error);
+        let r9 = resp.result.unwrap();
+        let body9: Value =
+            serde_json::from_str(r9["exchange"]["res_body"]["data"].as_str().unwrap()).unwrap();
+        assert_eq!(body9["path"], "/obj-raw-http1");
+        assert_eq!(body9["auth"], "Bearer hpanel-tok");
+
+        // Replay by ID with top-level headers + profile
+        let resp = daemon
+            .handle_request(RpcRequest {
+                id: json!(10),
+                op: "replay".to_string(),
+                params: json!({
+                    "id": saved_id,
+                    "headers": {"Authorization": "Bearer custom-id-tok"},
+                    "record": true
+                }),
+            })
+            .await;
+        assert!(
+            resp.ok,
+            "replay by id with headers failed: {:?}",
+            resp.error
+        );
+        let r10 = resp.result.unwrap();
+        let body10: Value =
+            serde_json::from_str(r10["exchange"]["res_body"]["data"].as_str().unwrap()).unwrap();
+        assert_eq!(body10["auth"], "Bearer custom-id-tok");
+
+        // Verify history query / path_prefix / in_scope_only & project finding_add / tag+value / note+value
+        let resp = daemon
+            .handle_request(RpcRequest {
+                id: json!(11),
+                op: "history".to_string(),
+                params: json!({"path_prefix": "/api/wh-api"}),
+            })
+            .await;
+        assert!(resp.ok);
+        assert_eq!(resp.result.unwrap()["count"], 2);
+
+        let resp = daemon
+            .handle_request(RpcRequest {
+                id: json!(12),
+                op: "project".to_string(),
+                params: json!({
+                    "action": "finding_add",
+                    "id": saved_id,
+                    "name": "Cross-tenant store read",
+                    "severity": "critical",
+                    "value": "Reproduced via ml_replay"
+                }),
+            })
+            .await;
+        assert!(resp.ok, "finding_add failed: {:?}", resp.error);
+
+        let resp = daemon
+            .handle_request(RpcRequest {
+                id: json!(13),
+                op: "project".to_string(),
+                params: json!({"action": "finding_list"}),
+            })
+            .await;
+        assert!(resp.ok);
+        assert_eq!(
+            resp.result.unwrap()["findings"].as_array().unwrap().len(),
+            1
+        );
+
+        let resp = daemon
+            .handle_request(RpcRequest {
+                id: json!(14),
+                op: "project".to_string(),
+                params: json!({"action": "tag", "id": saved_id, "value": "tenancy"}),
+            })
+            .await;
+        assert!(resp.ok, "tag with value failed: {:?}", resp.error);
+
+        let resp = daemon
+            .handle_request(RpcRequest {
+                id: json!(15),
+                op: "project".to_string(),
+                params: json!({"action": "note", "id": saved_id, "value": "verified"}),
+            })
+            .await;
+        assert!(resp.ok, "note with value failed: {:?}", resp.error);
+
+        server.abort();
         let _ = std::fs::remove_dir_all(&ca_dir);
     }
 }
