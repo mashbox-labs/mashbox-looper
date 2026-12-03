@@ -1,8 +1,9 @@
 use base64::Engine;
 use chrono::Utc;
 use looper_analyze::{
-    analyze_exchange, build_sitemap, decompress_body, extract_js_endpoints, find_jwts_in_exchange,
-    infer_openapi, parse_graphql_request, parse_sse_events, trace_provenance,
+    analyze_exchange, build_sitemap, canonicalize_path_with_params, decompress_body,
+    extract_js_endpoints, find_jwts_in_exchange, infer_openapi, parse_graphql_request,
+    parse_sse_events, trace_provenance, LiveApiTree,
 };
 use looper_core::{
     is_in_scope, Finding, HeaderPair, HistoryFilter, HttpExchange, LooperError, MatchReplaceRule,
@@ -84,15 +85,19 @@ pub struct DaemonState {
     default_ca_dir: PathBuf,
     proxy: Option<RunningProxy>,
     breakpoint_rules: Vec<BreakpointRule>,
+    live_tree: Arc<RwLock<LiveApiTree>>,
 }
 
 impl DaemonState {
     pub fn new(store: Arc<LooperStore>, default_ca_dir: PathBuf) -> Self {
+        let live_tree = Arc::new(RwLock::new(LiveApiTree::new()));
+        let _ = sync_live_tree_from_store(&store, &live_tree);
         Self {
             store,
             default_ca_dir,
             proxy: None,
             breakpoint_rules: Vec::new(),
+            live_tree,
         }
     }
 
@@ -117,7 +122,7 @@ impl DaemonState {
             "inspect" => self.op_inspect(req.params),
             "replay" => self.op_replay(req.params).await,
             "diff" => self.op_diff(req.params).await,
-            "analyze" => self.op_analyze(req.params),
+            "analyze" => self.op_analyze(req.params).await,
             "project" => self.op_project(req.params),
             other => Err(LooperError::InvalidInput(format!("unknown op: {other}"))),
         };
@@ -161,7 +166,11 @@ impl DaemonState {
         let match_rules = Arc::new(RwLock::new(self.store.load_match_rules()?));
 
         let (event_tx, event_rx) = mpsc::unbounded_channel();
-        let recorder_task = spawn_recorder(Arc::clone(&self.store), event_rx);
+        let recorder_task = spawn_recorder_with_tree(
+            Arc::clone(&self.store),
+            event_rx,
+            Some(Arc::clone(&self.live_tree)),
+        );
 
         let server = ProxyServer::new(
             ProxyConfig {
@@ -505,6 +514,7 @@ impl DaemonState {
         struct Params {
             id: Option<i64>,
             url: Option<String>,
+            path: Option<String>,
             method: Option<String>,
             headers: Option<Value>,
             body: Option<Value>,
@@ -521,6 +531,12 @@ impl DaemonState {
             use_tls: Option<bool>,
             overrides: Option<ReplayOverrides>,
             profile: Option<String>,
+            profiles: Option<Vec<String>>,
+            #[serde(alias = "mutations", alias = "values")]
+            mutate_ids: Option<Vec<String>>,
+            mutate_target: Option<String>,
+            rate_limit_ms: Option<u64>,
+            max_requests: Option<usize>,
             #[serde(default)]
             follow_redirects: bool,
             #[serde(default)]
@@ -567,6 +583,33 @@ impl DaemonState {
                 .any(|h| h.name.eq_ignore_ascii_case("content-type"))
         {
             extra_headers.push(HeaderPair::new("Content-Type", "application/json"));
+        }
+
+        // Mutation-matrix mode: sweep path IDs x profiles cleanly with scope & rate guardrails
+        if let Some(mutate_ids) = p.mutate_ids.filter(|v| !v.is_empty()) {
+            return self
+                .op_replay_mutation_matrix(
+                    &client,
+                    p.id,
+                    p.url.as_deref(),
+                    p.path.as_deref(),
+                    p.method,
+                    extra_headers,
+                    body_override,
+                    p.host,
+                    p.port,
+                    p.use_tls,
+                    p.overrides,
+                    p.profile,
+                    p.profiles,
+                    mutate_ids,
+                    p.mutate_target.as_deref(),
+                    p.rate_limit_ms.unwrap_or(50).max(25),
+                    p.max_requests.unwrap_or(25).clamp(1, 50),
+                    p.follow_redirects,
+                    should_save,
+                )
+                .await;
         }
 
         let loaded_profile = match p.profile {
@@ -617,8 +660,12 @@ impl DaemonState {
             if let Some(ref prof) = loaded_profile {
                 ex = apply_session_profile(&ex, prof);
             }
-            let overrides =
+            let mut overrides =
                 merge_replay_overrides(p.overrides, p.method, extra_headers, body_override);
+            if let Some(path_ov) = p.path {
+                let ov = overrides.get_or_insert_with(ReplayOverrides::default);
+                ov.path = Some(path_ov);
+            }
             let req = match overrides {
                 Some(ov) => ReplayRequest::from_exchange_with_overrides(ex, ov),
                 None => ReplayRequest::from_exchange(ex),
@@ -638,7 +685,7 @@ impl DaemonState {
                 host: p.host.unwrap_or(parsed.host),
                 port: p.port.unwrap_or(parsed.port),
                 method: p.method.unwrap_or_else(|| "GET".to_string()),
-                path: parsed.path,
+                path: p.path.unwrap_or(parsed.path),
                 query: parsed.query,
                 http_version: "HTTP/1.1".to_string(),
                 req_headers: extra_headers,
@@ -678,10 +725,186 @@ impl DaemonState {
             let saved_id = self.store.insert_exchange(&replayed)?;
             replayed.id = saved_id;
         }
+        ingest_into_live_tree(
+            &self.store,
+            &self.live_tree,
+            &replayed,
+            p.profile.as_deref(),
+        );
 
         Ok(json!({
             "saved": should_save,
             "exchange": build_inspect_json(&replayed, &[], true, DEFAULT_MAX_BODY_BYTES),
+        }))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn op_replay_mutation_matrix(
+        &self,
+        client: &ReplayClient,
+        id: Option<i64>,
+        url: Option<&str>,
+        path_override: Option<&str>,
+        method: Option<String>,
+        extra_headers: Vec<HeaderPair>,
+        body_override: Option<Vec<u8>>,
+        explicit_host: Option<String>,
+        explicit_port: Option<u16>,
+        explicit_tls: Option<bool>,
+        overrides: Option<ReplayOverrides>,
+        single_profile: Option<String>,
+        multi_profiles: Option<Vec<String>>,
+        mutate_ids: Vec<String>,
+        mutate_target: Option<&str>,
+        rate_limit_ms: u64,
+        max_requests: usize,
+        follow_redir: bool,
+        should_save: bool,
+    ) -> Result<Value> {
+        let mut base_ex = if let Some(ex_id) = id {
+            let mut ex = self
+                .store
+                .get_exchange(ex_id)?
+                .ok_or_else(|| LooperError::Store(format!("exchange {ex_id} not found")))?;
+            if let Some(url_str) = url {
+                let parsed = parse_http_url(url_str)?;
+                ex.scheme = parsed.scheme;
+                ex.host = parsed.host;
+                ex.port = parsed.port;
+                ex.path = parsed.path;
+                ex.query = parsed.query;
+                ex.req_headers
+                    .retain(|h| !h.name.eq_ignore_ascii_case("host"));
+            }
+            if let Some(p) = path_override {
+                ex.path = p.to_string();
+            }
+            ex
+        } else if let Some(url_str) = url {
+            let parsed = parse_http_url(url_str)?;
+            let mut ex = HttpExchange {
+                id: 0,
+                timestamp_ms: Utc::now().timestamp_millis(),
+                scheme: parsed.scheme,
+                host: explicit_host.unwrap_or(parsed.host),
+                port: explicit_port.unwrap_or(parsed.port),
+                method: method.clone().unwrap_or_else(|| "GET".to_string()),
+                path: path_override.map(str::to_string).unwrap_or(parsed.path),
+                query: parsed.query,
+                http_version: "HTTP/1.1".to_string(),
+                req_headers: Vec::new(),
+                req_body: Vec::new(),
+                status: None,
+                res_headers: Vec::new(),
+                res_body: Vec::new(),
+                duration_ms: 0,
+                content_type: None,
+                tags: Vec::new(),
+                note: None,
+                source: "replay".to_string(),
+            };
+            if let Some(tls) = explicit_tls {
+                ex.scheme = if tls { "https" } else { "http" }.to_string();
+            }
+            ex
+        } else {
+            return Err(LooperError::InvalidInput(
+                "mutation-matrix replay requires either 'id' or 'url' alongside 'mutate_ids'"
+                    .to_string(),
+            ));
+        };
+
+        if let Some(ov) = merge_replay_overrides(overrides, method, extra_headers, body_override) {
+            base_ex = looper_replay::apply_overrides(&base_ex, &ov);
+        }
+
+        let scope_rules = self.store.load_scope_rules()?;
+        let profile_slots: Vec<Option<SessionProfile>> =
+            if let Some(names) = multi_profiles.filter(|v| !v.is_empty()) {
+                let mut list = Vec::with_capacity(names.len());
+                for name in names {
+                    let prof = self.store.get_session(&name)?.ok_or_else(|| {
+                        LooperError::Store(format!("session profile '{name}' not found"))
+                    })?;
+                    list.push(Some(prof));
+                }
+                list
+            } else if let Some(name) = single_profile {
+                let prof = self.store.get_session(&name)?.ok_or_else(|| {
+                    LooperError::Store(format!("session profile '{name}' not found"))
+                })?;
+                vec![Some(prof)]
+            } else {
+                vec![None]
+            };
+
+        let mut results = Vec::new();
+        let mut baseline_resp: Option<HttpExchange> = None;
+        let mut count = 0usize;
+
+        'outer: for val in &mutate_ids {
+            let mutated_path = mutate_path_value(&base_ex.path, mutate_target, val)?;
+            if !scope_rules.is_empty() && !is_in_scope(&scope_rules, &base_ex.host, &mutated_path) {
+                return Err(LooperError::InvalidInput(format!(
+                    "mutated target '{}{}' is out of configured scope",
+                    base_ex.host, mutated_path
+                )));
+            }
+            for prof_opt in &profile_slots {
+                if count >= max_requests {
+                    break 'outer;
+                }
+                if count > 0 {
+                    tokio::time::sleep(std::time::Duration::from_millis(rate_limit_ms)).await;
+                }
+                let mut ex_case = base_ex.clone();
+                ex_case.path = mutated_path.clone();
+                let prof_name = prof_opt.as_ref().map(|p| p.name.clone());
+                if let Some(prof) = prof_opt {
+                    ex_case = apply_session_profile(&ex_case, prof);
+                }
+                let first = client
+                    .execute(&ReplayRequest::from_exchange(ex_case))
+                    .await?;
+                let mut resp = if follow_redir {
+                    follow_redirects(client, first, 10).await?
+                } else {
+                    first
+                };
+                if should_save {
+                    let saved_id = self.store.insert_exchange(&resp)?;
+                    resp.id = saved_id;
+                }
+                ingest_into_live_tree(&self.store, &self.live_tree, &resp, prof_name.as_deref());
+
+                let similarity = if let Some(ref base) = baseline_resp {
+                    diff_exchanges(base, &resp).similarity
+                } else {
+                    baseline_resp = Some(resp.clone());
+                    1.0
+                };
+                results.push(json!({
+                    "value": val,
+                    "profile": prof_name,
+                    "url": resp.full_url(),
+                    "path": resp.path,
+                    "status": resp.status,
+                    "body_len": resp.res_body.len(),
+                    "duration_ms": resp.duration_ms,
+                    "similarity_to_baseline": similarity,
+                    "exchange_id": if should_save { Some(resp.id) } else { None },
+                }));
+                count += 1;
+            }
+        }
+
+        Ok(json!({
+            "mode": "mutation_matrix",
+            "saved": should_save,
+            "count": results.len(),
+            "max_requests_cap": 50,
+            "rate_limit_ms": rate_limit_ms,
+            "results": results,
         }))
     }
 
@@ -744,7 +967,7 @@ impl DaemonState {
         ))
     }
 
-    fn op_analyze(&self, params: Value) -> Result<Value> {
+    async fn op_analyze(&self, params: Value) -> Result<Value> {
         #[derive(Debug, Deserialize)]
         struct Params {
             #[serde(alias = "action")]
@@ -753,8 +976,75 @@ impl DaemonState {
             host: Option<String>,
             limit: Option<usize>,
             value: Option<String>,
+            #[serde(default)]
+            active: bool,
+            profile: Option<String>,
+            method: Option<String>,
+            max_requests: Option<usize>,
+            rate_limit_ms: Option<u64>,
+            timeout_ms: Option<u64>,
+            record: Option<bool>,
+            #[serde(default)]
+            accept_invalid_certs: bool,
         }
         let p: Params = parse_params(params)?;
+        if matches!(p.kind.as_str(), "tree" | "explore") {
+            if p.active {
+                return self
+                    .op_analyze_expand(
+                        p.host.as_deref(),
+                        p.profile.as_deref(),
+                        p.method.as_deref(),
+                        p.max_requests,
+                        p.rate_limit_ms,
+                        p.timeout_ms,
+                        p.record.unwrap_or(true),
+                        p.accept_invalid_certs,
+                        p.limit.unwrap_or(25),
+                    )
+                    .await;
+            }
+            sync_live_tree_from_store(&self.store, &self.live_tree)?;
+            let default_profile = p.profile.or_else(|| {
+                self.store
+                    .list_sessions()
+                    .ok()
+                    .and_then(|s| s.into_iter().next().map(|x| x.name))
+            });
+            let snap = self
+                .live_tree
+                .read()
+                .map_err(|e| LooperError::Analyze(format!("live tree lock poisoned: {e}")))?
+                .snapshot(
+                    p.host.as_deref(),
+                    p.limit.unwrap_or(25),
+                    default_profile.as_deref(),
+                );
+            return Ok(json!({
+                "kind": "tree",
+                "active": false,
+                "stats": snap.stats,
+                "tree_text": snap.tree_text,
+                "hosts": snap.hosts,
+                "top_targets": snap.top_targets,
+                "unvisited_frontier": snap.unvisited_frontier,
+            }));
+        }
+        if p.kind == "expand" {
+            return self
+                .op_analyze_expand(
+                    p.host.as_deref(),
+                    p.profile.as_deref(),
+                    p.method.as_deref(),
+                    p.max_requests,
+                    p.rate_limit_ms,
+                    p.timeout_ms,
+                    p.record.unwrap_or(true),
+                    p.accept_invalid_certs,
+                    p.limit.unwrap_or(25),
+                )
+                .await;
+        }
         if p.kind == "trace" {
             let target_id = p.id.ok_or_else(|| {
                 LooperError::InvalidInput("analyze trace requires 'id'".to_string())
@@ -824,9 +1114,148 @@ impl DaemonState {
                 }))
             }
             other => Err(LooperError::InvalidInput(format!(
-                "unknown analyze kind: '{other}' (expected passive|sitemap|js_endpoints|openapi|trace)"
+                "unknown analyze kind: '{other}' (expected tree|expand|passive|sitemap|js_endpoints|openapi|trace)"
             ))),
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn op_analyze_expand(
+        &self,
+        host_filter: Option<&str>,
+        profile_name: Option<&str>,
+        method_opt: Option<&str>,
+        max_requests_opt: Option<usize>,
+        rate_limit_ms_opt: Option<u64>,
+        timeout_ms_opt: Option<u64>,
+        record: bool,
+        accept_invalid_certs: bool,
+        snapshot_limit: usize,
+    ) -> Result<Value> {
+        // 1. FAIL-CLOSED scope gate: refuse active probing unless at least one explicit include rule exists
+        let scope_rules = self.store.load_scope_rules()?;
+        if scope_rules.is_empty() || !scope_rules.iter().any(|r| r.include) {
+            return Err(LooperError::InvalidInput(
+                "expand is fail-closed and requires at least one explicit include scope rule. Set scope first: ml_proxy({\"action\":\"set_scope\",\"include\":[\"target.example.com\"]})".to_string(),
+            ));
+        }
+
+        // 2. Safe read-only HTTP methods ONLY
+        let method = method_opt.unwrap_or("GET").trim().to_ascii_uppercase();
+        if !matches!(method.as_str(), "GET" | "HEAD" | "OPTIONS") {
+            return Err(LooperError::InvalidInput(format!(
+                "expand only allows safe read-only methods GET, HEAD, or OPTIONS (got '{method}')"
+            )));
+        }
+
+        // 3. Hard caps on request count, rate pacing, and per-request timeout
+        let max_requests = max_requests_opt.unwrap_or(10).clamp(1, 50);
+        let rate_limit_ms = rate_limit_ms_opt.unwrap_or(100).max(50);
+        let timeout_ms = timeout_ms_opt.unwrap_or(10_000).clamp(500, 30_000);
+
+        let loaded_profile = match profile_name {
+            Some(name) => Some(self.store.get_session(name)?.ok_or_else(|| {
+                LooperError::Store(format!("session profile '{name}' not found"))
+            })?),
+            None => None,
+        };
+
+        sync_live_tree_from_store(&self.store, &self.live_tree)?;
+        let (before_frontier_count, candidates) = {
+            let guard = self
+                .live_tree
+                .read()
+                .map_err(|e| LooperError::Analyze(format!("live tree lock poisoned: {e}")))?;
+            let before = guard
+                .snapshot(host_filter, snapshot_limit, profile_name)
+                .stats
+                .unvisited_frontier_count;
+            let cands = guard.frontier_candidates(host_filter, &scope_rules, max_requests);
+            (before, cands)
+        };
+
+        let client = ReplayClient::new(accept_invalid_certs)
+            .with_timeout(std::time::Duration::from_millis(timeout_ms));
+        let mut probed = Vec::new();
+
+        for (idx, cand) in candidates.into_iter().enumerate() {
+            // Re-verify scope right before opening any network connection
+            if !is_in_scope(&scope_rules, &cand.host, &cand.concrete_path) {
+                continue;
+            }
+            if idx > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(rate_limit_ms)).await;
+            }
+            let mut ex = HttpExchange {
+                id: 0,
+                timestamp_ms: Utc::now().timestamp_millis(),
+                scheme: cand.scheme.clone(),
+                host: cand.host.clone(),
+                port: cand.port,
+                method: method.clone(),
+                path: cand.concrete_path.clone(),
+                query: None,
+                http_version: "HTTP/1.1".to_string(),
+                req_headers: vec![HeaderPair::new("Accept", "application/json, */*;q=0.8")],
+                req_body: Vec::new(),
+                status: None,
+                res_headers: Vec::new(),
+                res_body: Vec::new(),
+                duration_ms: 0,
+                content_type: None,
+                tags: vec!["expand".to_string()],
+                note: None,
+                source: "replay".to_string(),
+            };
+            if let Some(ref prof) = loaded_profile {
+                ex = apply_session_profile(&ex, prof);
+            }
+
+            // Never auto-follow redirects during expand (in-scope Location headers are passively mined!)
+            match client.execute(&ReplayRequest::from_exchange(ex)).await {
+                Ok(mut resp) => {
+                    if record {
+                        let saved_id = self.store.insert_exchange(&resp)?;
+                        resp.id = saved_id;
+                    }
+                    ingest_into_live_tree(&self.store, &self.live_tree, &resp, profile_name);
+                    probed.push(json!({
+                        "url": cand.url,
+                        "method": method,
+                        "status": resp.status,
+                        "body_len": resp.res_body.len(),
+                        "duration_ms": resp.duration_ms,
+                        "exchange_id": if record { Some(resp.id) } else { None },
+                    }));
+                }
+                Err(e) => {
+                    probed.push(json!({
+                        "url": cand.url,
+                        "method": method,
+                        "error": e.to_string(),
+                    }));
+                }
+            }
+        }
+
+        let updated = self
+            .live_tree
+            .read()
+            .map_err(|e| LooperError::Analyze(format!("live tree lock poisoned: {e}")))?
+            .snapshot(host_filter, snapshot_limit, profile_name);
+
+        Ok(json!({
+            "kind": "expand",
+            "active": true,
+            "method": method,
+            "max_requests_cap": 50,
+            "rate_limit_ms": rate_limit_ms,
+            "probed_count": probed.len(),
+            "probed": probed,
+            "frontier_before": before_frontier_count,
+            "frontier_after": updated.stats.unvisited_frontier_count,
+            "tree": updated,
+        }))
     }
 
     fn op_project(&self, params: Value) -> Result<Value> {
@@ -1164,13 +1593,29 @@ pub async fn run_serve(store: Arc<LooperStore>, default_ca_dir: PathBuf) -> Resu
 
 pub fn spawn_recorder(
     store: Arc<LooperStore>,
+    rx: mpsc::UnboundedReceiver<CapturedEvent>,
+) -> JoinHandle<()> {
+    spawn_recorder_with_tree(store, rx, None)
+}
+
+pub fn spawn_recorder_with_tree(
+    store: Arc<LooperStore>,
     mut rx: mpsc::UnboundedReceiver<CapturedEvent>,
+    live_tree: Option<Arc<RwLock<LiveApiTree>>>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         while let Some(event) = rx.recv().await {
             let store_clone = Arc::clone(&store);
+            let tree_clone = live_tree.as_ref().map(Arc::clone);
             let res = tokio::task::spawn_blocking(move || match event {
-                CapturedEvent::Http(ex) => store_clone.insert_exchange(&ex).map(|_| ()),
+                CapturedEvent::Http(mut ex) => {
+                    let id = store_clone.insert_exchange(&ex)?;
+                    ex.id = id;
+                    if let Some(tree) = tree_clone {
+                        ingest_into_live_tree(&store_clone, &tree, &ex, None);
+                    }
+                    Ok(())
+                }
                 CapturedEvent::Ws(msg) => store_clone.insert_ws_message(&msg).map(|_| ()),
             })
             .await;
@@ -1182,6 +1627,92 @@ pub fn spawn_recorder(
             }
         }
     })
+}
+
+fn ingest_into_live_tree(
+    store: &LooperStore,
+    live_tree: &Arc<RwLock<LiveApiTree>>,
+    ex: &HttpExchange,
+    explicit_profile: Option<&str>,
+) {
+    let sessions = store.list_sessions().unwrap_or_default();
+    let scope_rules = store.load_scope_rules().unwrap_or_default();
+    if let Ok(mut guard) = live_tree.write() {
+        guard.ingest_exchange(ex, explicit_profile, &sessions, &scope_rules);
+    }
+}
+
+fn sync_live_tree_from_store(
+    store: &LooperStore,
+    live_tree: &Arc<RwLock<LiveApiTree>>,
+) -> Result<()> {
+    let last_id = live_tree
+        .read()
+        .map_err(|e| LooperError::Analyze(format!("live tree lock poisoned: {e}")))?
+        .last_ingested_exchange_id;
+    let summaries = store.query_history(&HistoryFilter::default())?;
+    let pending: Vec<i64> = summaries
+        .into_iter()
+        .filter(|s| s.id > last_id)
+        .map(|s| s.id)
+        .collect();
+    if pending.is_empty() {
+        return Ok(());
+    }
+    let sessions = store.list_sessions().unwrap_or_default();
+    let scope_rules = store.load_scope_rules().unwrap_or_default();
+    let mut guard = live_tree
+        .write()
+        .map_err(|e| LooperError::Analyze(format!("live tree lock poisoned: {e}")))?;
+    for id in pending {
+        if id <= guard.last_ingested_exchange_id {
+            continue;
+        }
+        if let Some(ex) = store.get_exchange(id)? {
+            guard.ingest_exchange(&ex, None, &sessions, &scope_rules);
+        }
+    }
+    Ok(())
+}
+
+fn mutate_path_value(path: &str, explicit_target: Option<&str>, value: &str) -> Result<String> {
+    if let Some(target) = explicit_target {
+        if !target.is_empty() && path.contains(target) {
+            return Ok(path.replacen(target, value, 1));
+        }
+        return Err(LooperError::InvalidInput(format!(
+            "mutate_target '{target}' not found in path '{path}'"
+        )));
+    }
+    for placeholder in [
+        "{id}",
+        "{uuid}",
+        "{hex}",
+        "{param}",
+        "%7Bid%7D",
+        "%7bid%7d",
+        "%7Buuid%7D",
+        "%7buuid%7d",
+        "%7Bhex%7D",
+        "%7bhex%7d",
+        "%7Bparam%7D",
+        "%7bparam%7d",
+    ] {
+        if path.contains(placeholder) {
+            return Ok(path.replacen(placeholder, value, 1));
+        }
+    }
+    let (_, params) = canonicalize_path_with_params(path);
+    if let Some(last_param) = params.last() {
+        let mut segs: Vec<String> = path.split('/').map(str::to_string).collect();
+        if last_param.segment_index < segs.len() {
+            segs[last_param.segment_index] = value.to_string();
+            return Ok(segs.join("/"));
+        }
+    }
+    Err(LooperError::InvalidInput(format!(
+        "no placeholder ({{id}}/{{uuid}}/{{hex}}) or numeric/UUID/hex ID segment found in path '{path}'; pass 'mutate_target' to specify which substring to swap"
+    )))
 }
 
 pub fn load_exchanges_for_analysis(
@@ -2918,6 +3449,244 @@ mod tests {
             })
             .await;
         assert!(resp.ok, "note with value failed: {:?}", resp.error);
+
+        server.abort();
+        let _ = std::fs::remove_dir_all(&ca_dir);
+    }
+
+    #[tokio::test]
+    async fn live_api_tree_guarded_expand_and_mutation_matrix() {
+        use tokio::io::AsyncReadExt;
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let Ok(n) = sock.read(&mut buf).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    let req_str = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req_str.lines().next().unwrap_or("");
+                    let path = first_line.split_whitespace().nth(1).unwrap_or("/");
+                    let auth = req_str
+                        .lines()
+                        .find_map(|l| {
+                            l.split_once(':').and_then(|(k, v)| {
+                                k.trim()
+                                    .eq_ignore_ascii_case("authorization")
+                                    .then(|| v.trim().to_string())
+                            })
+                        })
+                        .unwrap_or_default();
+
+                    let (status_line, extra_hdr, body) = match path {
+                        "/api/v1/stores/101" => (
+                            "HTTP/1.1 200 OK",
+                            "Link: </api/v1/stores/101/invoices>; rel=\"invoices\"\r\n",
+                            r#"{"store_id":101,"href":"/api/v1/stores/101/billing","ext":"https://evil.out-of-scope.test/secret"}"#,
+                        ),
+                        "/api/v1/stores/102" => {
+                            if auth.is_empty() {
+                                ("HTTP/1.1 403 Forbidden", "", r#"{"error":"forbidden"}"#)
+                            } else {
+                                (
+                                    "HTTP/1.1 200 OK",
+                                    "",
+                                    r#"{"store_id":102,"owner":"tenant-b"}"#,
+                                )
+                            }
+                        }
+                        "/api/v1/stores/101/billing" => (
+                            "HTTP/1.1 200 OK",
+                            "",
+                            r#"{"billing":"ok","next":"/api/v1/admin/payouts"}"#,
+                        ),
+                        "/api/v1/stores/101/invoices" => {
+                            ("HTTP/1.1 200 OK", "", r#"{"invoices":[1,2,3]}"#)
+                        }
+                        _ => ("HTTP/1.1 404 Not Found", "", r#"{"error":"not_found"}"#),
+                    };
+
+                    let resp = format!(
+                        "{status_line}\r\nContent-Type: application/json\r\n{extra_hdr}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let store = Arc::new(LooperStore::open_in_memory().unwrap());
+        let ca_dir = std::env::temp_dir().join(format!(
+            "mashbox-looper-serve-tree-ca-{}",
+            std::process::id()
+        ));
+        let mut daemon = DaemonState::new(Arc::clone(&store), ca_dir.clone());
+        let hp = format!("127.0.0.1:{}", addr.port());
+
+        // Set up admin, member, and unauth profiles
+        for (name, headers, strip) in [
+            (
+                "admin",
+                json!({"Authorization": "Bearer admin-tok"}),
+                json!([]),
+            ),
+            (
+                "member",
+                json!({"Authorization": "Bearer member-tok"}),
+                json!([]),
+            ),
+            ("unauth", json!({}), json!(["Authorization", "Cookie"])),
+        ] {
+            let r = daemon
+                .handle_request(RpcRequest {
+                    id: json!(1),
+                    op: "project".to_string(),
+                    params: json!({
+                        "action": "profile_set",
+                        "name": name,
+                        "headers": headers,
+                        "strip_headers": strip
+                    }),
+                })
+                .await;
+            assert!(r.ok);
+        }
+
+        // 1. Seed via ml_replay -> live tree updates automatically and mines frontier!
+        let r_seed = daemon
+            .handle_request(RpcRequest {
+                id: json!(2),
+                op: "replay".to_string(),
+                params: json!({
+                    "url": format!("http://{hp}/api/v1/stores/101"),
+                    "profile": "admin",
+                    "record": true
+                }),
+            })
+            .await;
+        assert!(r_seed.ok, "seed replay failed: {:?}", r_seed.error);
+        let seed_id = r_seed.result.unwrap()["exchange"]["id"].as_i64().unwrap();
+
+        let tree1 = daemon
+            .handle_request(RpcRequest {
+                id: json!(3),
+                op: "analyze".to_string(),
+                params: json!({"action": "tree"}),
+            })
+            .await;
+        assert!(tree1.ok, "analyze tree failed: {:?}", tree1.error);
+        let t1 = tree1.result.unwrap();
+        assert_eq!(t1["active"], false);
+        assert_eq!(t1["stats"]["visited_endpoints"], 1);
+        assert_eq!(t1["stats"]["unvisited_frontier_count"], 2);
+        // Out-of-scope host must NOT be mined into tree
+        assert!(t1["hosts"].get("evil.out-of-scope.test").is_none());
+
+        // 2. expand MUST FAIL CLOSED when no scope is configured!
+        let exp_fail = daemon
+            .handle_request(RpcRequest {
+                id: json!(4),
+                op: "analyze".to_string(),
+                params: json!({"action": "expand"}),
+            })
+            .await;
+        assert!(!exp_fail.ok);
+        assert!(exp_fail.error.unwrap().contains("fail-closed"));
+
+        // 3. Configure scope -> expand MUST STILL REJECT unsafe POST method!
+        let scope_r = daemon
+            .handle_request(RpcRequest {
+                id: json!(5),
+                op: "proxy_set_scope".to_string(),
+                params: json!({"include": ["127.0.0.1"]}),
+            })
+            .await;
+        assert!(scope_r.ok);
+
+        let exp_post = daemon
+            .handle_request(RpcRequest {
+                id: json!(6),
+                op: "analyze".to_string(),
+                params: json!({"action": "expand", "method": "POST"}),
+            })
+            .await;
+        assert!(!exp_post.ok);
+        assert!(exp_post.error.unwrap().contains("GET, HEAD, or OPTIONS"));
+
+        // 4. Guarded expand (GET) probes frontier AND feeds 2nd-hop /api/v1/admin/payouts back into tree!
+        let exp_ok = daemon
+            .handle_request(RpcRequest {
+                id: json!(7),
+                op: "analyze".to_string(),
+                params: json!({
+                    "action": "expand",
+                    "profile": "admin",
+                    "method": "GET",
+                    "max_requests": 5,
+                    "rate_limit_ms": 50
+                }),
+            })
+            .await;
+        assert!(exp_ok.ok, "expand failed: {:?}", exp_ok.error);
+        let er = exp_ok.result.unwrap();
+        assert_eq!(er["probed_count"], 2);
+        let frontier_paths: Vec<&str> = er["tree"]["unvisited_frontier"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|x| x["canonical_path"].as_str())
+            .collect();
+        assert!(
+            frontier_paths.contains(&"/api/v1/admin/payouts"),
+            "expected 2nd-hop /api/v1/admin/payouts in frontier, got {frontier_paths:?}"
+        );
+
+        // 5. Mutation-matrix replay on captured exchange #seed_id across IDs x profiles
+        let mm = daemon
+            .handle_request(RpcRequest {
+                id: json!(8),
+                op: "replay".to_string(),
+                params: json!({
+                    "id": seed_id,
+                    "mutate_ids": ["101", "102"],
+                    "profiles": ["member", "unauth"],
+                    "rate_limit_ms": 25,
+                    "record": true
+                }),
+            })
+            .await;
+        assert!(mm.ok, "mutation_matrix failed: {:?}", mm.error);
+        let mm_res = mm.result.unwrap();
+        assert_eq!(mm_res["mode"], "mutation_matrix");
+        assert_eq!(mm_res["count"], 4);
+
+        // Tree now detects BOTH cross_profile_200 AND auth_boundary on /api/v1/stores/{id}!
+        let tree2 = daemon
+            .handle_request(RpcRequest {
+                id: json!(9),
+                op: "analyze".to_string(),
+                params: json!({"action": "tree"}),
+            })
+            .await;
+        assert!(tree2.ok);
+        let t2 = tree2.result.unwrap();
+        assert!(t2["stats"]["cross_profile_200_count"].as_u64().unwrap() >= 1);
+        assert!(t2["stats"]["auth_boundary_count"].as_u64().unwrap() >= 1);
+        // Zero secret tokens leaked in tree JSON
+        let serialized = serde_json::to_string(&t2).unwrap();
+        assert!(!serialized.contains("admin-tok"));
+        assert!(!serialized.contains("member-tok"));
 
         server.abort();
         let _ = std::fs::remove_dir_all(&ca_dir);

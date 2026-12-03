@@ -11,11 +11,11 @@ use looper_analyze::{
 };
 use looper_core::{HistoryFilter, LooperError, Result};
 use looper_proxy::{CertificateAuthority, ProxyConfig, ProxyServer};
-use looper_replay::{
-    apply_session_profile, diff_exchanges, run_repro_suite, ReplayClient, ReplayRequest, ReproSuite,
-};
+use looper_replay::{diff_exchanges, run_repro_suite, ReplayClient, ReproSuite};
 use looper_store::{export_burp_xml, export_curl, export_markdown, export_raw_http, LooperStore};
+use serde_json::{json, Map, Value};
 use std::collections::BTreeSet;
+use std::io::Read;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
@@ -40,6 +40,8 @@ enum AnalyzeKind {
     #[value(name = "js-endpoints")]
     JsEndpoints,
     Openapi,
+    Tree,
+    Expand,
 }
 
 #[derive(Debug, Clone, ValueEnum)]
@@ -62,6 +64,65 @@ enum ExportCommand {
     Http { id: i64 },
     /// Export a single exchange as a triager-friendly Markdown repro block
     Markdown { id: i64 },
+}
+
+#[derive(Debug, clap::Args)]
+struct ReplayArgs {
+    #[arg(long)]
+    project: Option<PathBuf>,
+    /// Optional captured exchange ID to replay
+    id: Option<i64>,
+    /// Read raw HTTP/1.1 request from file path (or '-' for stdin)
+    #[arg(long)]
+    raw: Option<String>,
+    /// Full http(s):// URL for structured replay
+    #[arg(long)]
+    url: Option<String>,
+    /// HTTP method override (default GET for --url)
+    #[arg(long)]
+    method: Option<String>,
+    /// Path override (e.g. /api/v1/stores/102)
+    #[arg(long)]
+    path: Option<String>,
+    /// Extra header in 'Name: Value' format (repeatable)
+    #[arg(short = 'H', long = "header")]
+    headers: Vec<String>,
+    /// Request body string
+    #[arg(long)]
+    body: Option<String>,
+    /// JSON request body (sets Content-Type: application/json)
+    #[arg(long = "json-body")]
+    json_body: Option<String>,
+    #[arg(long)]
+    host: Option<String>,
+    #[arg(long)]
+    port: Option<u16>,
+    #[arg(long)]
+    use_tls: Option<bool>,
+    /// Session profile name
+    #[arg(long)]
+    profile: Option<String>,
+    /// Comma-separated session profile names for mutation-matrix replay
+    #[arg(long, value_delimiter = ',')]
+    profiles: Vec<String>,
+    /// Comma-separated IDs/values for path-ID mutation-matrix replay
+    #[arg(long = "mutate-ids", value_delimiter = ',')]
+    mutate_ids: Vec<String>,
+    /// Optional exact substring in path to replace during --mutate-ids
+    #[arg(long = "mutate-target")]
+    mutate_target: Option<String>,
+    #[arg(long = "max-requests")]
+    max_requests: Option<usize>,
+    #[arg(long = "rate-limit-ms")]
+    rate_limit_ms: Option<u64>,
+    #[arg(long = "follow-redirects")]
+    follow_redirects: bool,
+    #[arg(long, alias = "record")]
+    save: bool,
+    #[arg(long)]
+    accept_invalid_certs: bool,
+    #[arg(long)]
+    json: bool,
 }
 
 #[derive(Debug, Subcommand)]
@@ -102,20 +163,8 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// Replay a captured exchange
-    Replay {
-        #[arg(long)]
-        project: PathBuf,
-        id: i64,
-        #[arg(long)]
-        profile: Option<String>,
-        #[arg(long)]
-        save: bool,
-        #[arg(long)]
-        accept_invalid_certs: bool,
-        #[arg(long)]
-        json: bool,
-    },
+    /// Replay a captured exchange, raw HTTP/1.1 file/stdin, URL, or path-ID mutation matrix
+    Replay(Box<ReplayArgs>),
     /// Diff two captured exchanges
     Diff {
         #[arg(long)]
@@ -125,7 +174,7 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// Run passive analysis, sitemap, JS endpoint extraction, or OpenAPI inference
+    /// Run passive analysis, live API tree, guarded expand, sitemap, JS endpoint extraction, or OpenAPI inference
     Analyze {
         #[arg(long)]
         project: PathBuf,
@@ -135,6 +184,18 @@ enum Commands {
         id: Option<i64>,
         #[arg(long)]
         host: Option<String>,
+        #[arg(long)]
+        limit: Option<usize>,
+        #[arg(long)]
+        profile: Option<String>,
+        #[arg(long)]
+        method: Option<String>,
+        #[arg(long = "max-requests")]
+        max_requests: Option<usize>,
+        #[arg(long = "rate-limit-ms")]
+        rate_limit_ms: Option<u64>,
+        #[arg(long)]
+        accept_invalid_certs: bool,
         #[arg(long)]
         json: bool,
     },
@@ -203,6 +264,22 @@ enum Commands {
         #[arg(long)]
         ca_dir: Option<PathBuf>,
     },
+}
+
+fn default_project_path() -> PathBuf {
+    if let Ok(home) = std::env::var("HOME") {
+        let p = PathBuf::from(home)
+            .join(".local")
+            .join("share")
+            .join("mashbox-looper")
+            .join("default.db");
+        if let Some(parent) = p.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        p
+    } else {
+        PathBuf::from("default.db")
+    }
 }
 
 fn default_ca_dir() -> PathBuf {
@@ -388,46 +465,155 @@ async fn run(cli: Cli) -> Result<()> {
             }
             Ok(())
         }
-        Commands::Replay {
-            project,
-            id,
-            profile,
-            save,
-            accept_invalid_certs,
-            json,
-        } => {
-            let store = LooperStore::open(&project)?;
-            let mut ex = store
-                .get_exchange(id)?
-                .ok_or_else(|| LooperError::Store(format!("exchange {id} not found")))?;
-            if let Some(profile_name) = profile {
-                let prof = store.get_session(&profile_name)?.ok_or_else(|| {
-                    LooperError::Store(format!("session profile '{profile_name}' not found"))
-                })?;
-                ex = apply_session_profile(&ex, &prof);
-            }
+        Commands::Replay(args) => {
+            let ReplayArgs {
+                project,
+                id,
+                raw,
+                url,
+                method,
+                path,
+                headers,
+                body,
+                json_body,
+                host,
+                port,
+                use_tls,
+                profile,
+                profiles,
+                mutate_ids,
+                mutate_target,
+                max_requests,
+                rate_limit_ms,
+                follow_redirects,
+                save,
+                accept_invalid_certs,
+                json,
+            } = *args;
+            let project_path = project.unwrap_or_else(default_project_path);
+            let store = Arc::new(LooperStore::open(&project_path)?);
+            let mut daemon = serve::DaemonState::new(store, default_ca_dir());
 
-            let client = ReplayClient::new(accept_invalid_certs);
-            let mut replayed = client.execute(&ReplayRequest::from_exchange(ex)).await?;
-            if save {
-                replayed.id = store.insert_exchange(&replayed)?;
+            let mut params = Map::new();
+            if let Some(id) = id {
+                params.insert("id".to_string(), json!(id));
             }
+            if let Some(raw_src) = raw {
+                let raw_text = if raw_src == "-" {
+                    let mut buf = String::new();
+                    std::io::stdin().read_to_string(&mut buf)?;
+                    buf
+                } else {
+                    std::fs::read_to_string(&raw_src)?
+                };
+                params.insert("raw".to_string(), json!(raw_text));
+            }
+            if let Some(url) = url {
+                params.insert("url".to_string(), json!(url));
+            }
+            if let Some(method) = method {
+                params.insert("method".to_string(), json!(method));
+            }
+            if let Some(path) = path {
+                params.insert("path".to_string(), json!(path));
+            }
+            if !headers.is_empty() {
+                params.insert("headers".to_string(), json!(headers));
+            }
+            if let Some(body) = body {
+                params.insert("body".to_string(), json!(body));
+            }
+            if let Some(jb) = json_body {
+                let parsed: Value = serde_json::from_str(&jb)?;
+                params.insert("json".to_string(), parsed);
+            }
+            if let Some(host) = host {
+                params.insert("host".to_string(), json!(host));
+            }
+            if let Some(port) = port {
+                params.insert("port".to_string(), json!(port));
+            }
+            if let Some(use_tls) = use_tls {
+                params.insert("use_tls".to_string(), json!(use_tls));
+            }
+            if let Some(profile) = profile {
+                params.insert("profile".to_string(), json!(profile));
+            }
+            if !profiles.is_empty() {
+                params.insert("profiles".to_string(), json!(profiles));
+            }
+            if !mutate_ids.is_empty() {
+                params.insert("mutate_ids".to_string(), json!(mutate_ids));
+            }
+            if let Some(target) = mutate_target {
+                params.insert("mutate_target".to_string(), json!(target));
+            }
+            if let Some(mr) = max_requests {
+                params.insert("max_requests".to_string(), json!(mr));
+            }
+            if let Some(rl) = rate_limit_ms {
+                params.insert("rate_limit_ms".to_string(), json!(rl));
+            }
+            params.insert("follow_redirects".to_string(), json!(follow_redirects));
+            params.insert("save".to_string(), json!(save));
+            params.insert(
+                "accept_invalid_certs".to_string(),
+                json!(accept_invalid_certs),
+            );
 
+            let resp = daemon
+                .handle_request(serve::RpcRequest {
+                    id: json!(1),
+                    op: "replay".to_string(),
+                    params: Value::Object(params),
+                })
+                .await;
+            if !resp.ok {
+                return Err(LooperError::Replay(
+                    resp.error.unwrap_or_else(|| "replay failed".to_string()),
+                ));
+            }
+            let result = resp.result.unwrap_or(Value::Null);
             if json {
-                let val = serve::build_inspect_json(&replayed, &[], true, 64 * 1024);
-                println!("{}", serde_json::to_string_pretty(&val)?);
+                println!("{}", serde_json::to_string_pretty(&result)?);
+            } else if result.get("mode").and_then(Value::as_str) == Some("mutation_matrix") {
+                println!(
+                    "Mutation matrix ({} requests):",
+                    result["count"].as_u64().unwrap_or(0)
+                );
+                if let Some(rows) = result["results"].as_array() {
+                    for row in rows {
+                        println!(
+                            "  val={} profile={} {} -> status={} len={} sim={:.3}{}",
+                            row["value"].as_str().unwrap_or("-"),
+                            row["profile"].as_str().unwrap_or("-"),
+                            row["path"].as_str().unwrap_or("-"),
+                            row["status"]
+                                .as_u64()
+                                .map(|s| s.to_string())
+                                .unwrap_or_else(|| "-".to_string()),
+                            row["body_len"].as_u64().unwrap_or(0),
+                            row["similarity_to_baseline"].as_f64().unwrap_or(0.0),
+                            row["exchange_id"]
+                                .as_i64()
+                                .map(|eid| format!(" [saved as #{eid}]"))
+                                .unwrap_or_default(),
+                        );
+                    }
+                }
             } else {
+                let ex = &result["exchange"];
                 println!(
                     "Replayed {} {} -> status {} ({}ms){}",
-                    replayed.method,
-                    replayed.full_url(),
-                    replayed
-                        .status
+                    ex["method"].as_str().unwrap_or("?"),
+                    ex["url"].as_str().unwrap_or("?"),
+                    ex["status"]
+                        .as_u64()
                         .map(|s| s.to_string())
                         .unwrap_or_else(|| "-".to_string()),
-                    replayed.duration_ms,
-                    if save {
-                        format!(" [saved as #{}]", replayed.id)
+                    ex["duration_ms"].as_u64().unwrap_or(0),
+                    if result["saved"].as_bool().unwrap_or(false) {
+                        format!(" [saved as #{}]", ex["id"].as_i64().unwrap_or(0))
                     } else {
                         String::new()
                     }
@@ -471,10 +657,97 @@ async fn run(cli: Cli) -> Result<()> {
             kind,
             id,
             host,
+            limit,
+            profile,
+            method,
+            max_requests,
+            rate_limit_ms,
+            accept_invalid_certs,
             json,
         } => {
+            if matches!(kind, AnalyzeKind::Tree | AnalyzeKind::Expand) {
+                let store = Arc::new(LooperStore::open(&project)?);
+                let mut daemon = serve::DaemonState::new(store, default_ca_dir());
+                let action = match kind {
+                    AnalyzeKind::Tree => "tree",
+                    AnalyzeKind::Expand => "expand",
+                    _ => unreachable!(),
+                };
+                let mut params = Map::new();
+                params.insert("action".to_string(), json!(action));
+                if let Some(h) = host {
+                    params.insert("host".to_string(), json!(h));
+                }
+                if let Some(l) = limit {
+                    params.insert("limit".to_string(), json!(l));
+                }
+                if let Some(p) = profile {
+                    params.insert("profile".to_string(), json!(p));
+                }
+                if let Some(m) = method {
+                    params.insert("method".to_string(), json!(m));
+                }
+                if let Some(mr) = max_requests {
+                    params.insert("max_requests".to_string(), json!(mr));
+                }
+                if let Some(rl) = rate_limit_ms {
+                    params.insert("rate_limit_ms".to_string(), json!(rl));
+                }
+                params.insert(
+                    "accept_invalid_certs".to_string(),
+                    json!(accept_invalid_certs),
+                );
+                let resp = daemon
+                    .handle_request(serve::RpcRequest {
+                        id: json!(1),
+                        op: "analyze".to_string(),
+                        params: Value::Object(params),
+                    })
+                    .await;
+                if !resp.ok {
+                    return Err(LooperError::Analyze(
+                        resp.error.unwrap_or_else(|| "analyze failed".to_string()),
+                    ));
+                }
+                let result = resp.result.unwrap_or(Value::Null);
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&result)?);
+                } else if action == "tree" {
+                    println!("{}", result["tree_text"].as_str().unwrap_or("(empty tree)"));
+                    println!(
+                        "\nStats: endpoints={} visited={} frontier={} id_bearing={} auth_boundary={} cross_profile_200={}",
+                        result["stats"]["total_endpoints"],
+                        result["stats"]["visited_endpoints"],
+                        result["stats"]["unvisited_frontier_count"],
+                        result["stats"]["id_bearing_count"],
+                        result["stats"]["auth_boundary_count"],
+                        result["stats"]["cross_profile_200_count"],
+                    );
+                } else {
+                    println!(
+                        "Expanded {} frontier node(s) ({} -> {} remaining):",
+                        result["probed_count"], result["frontier_before"], result["frontier_after"]
+                    );
+                    if let Some(probed) = result["probed"].as_array() {
+                        for item in probed {
+                            if let Some(err) = item.get("error").and_then(Value::as_str) {
+                                println!("  ERR {} -> {err}", item["url"].as_str().unwrap_or("?"));
+                            } else {
+                                println!(
+                                    "  {} {} -> status={}",
+                                    item["method"].as_str().unwrap_or("GET"),
+                                    item["url"].as_str().unwrap_or("?"),
+                                    item["status"]
+                                );
+                            }
+                        }
+                    }
+                }
+                return Ok(());
+            }
+
             let store = LooperStore::open(&project)?;
-            let exchanges = serve::load_exchanges_for_analysis(&store, id, host.clone(), None)?;
+            let exchanges = serve::load_exchanges_for_analysis(&store, id, host.clone(), limit)?;
             match kind {
                 AnalyzeKind::Passive => {
                     let mut findings = Vec::new();
@@ -533,6 +806,7 @@ async fn run(cli: Cli) -> Result<()> {
                     let spec = infer_openapi(&exchanges, &target_host);
                     println!("{}", serde_json::to_string_pretty(&spec)?);
                 }
+                AnalyzeKind::Tree | AnalyzeKind::Expand => unreachable!(),
             }
             Ok(())
         }

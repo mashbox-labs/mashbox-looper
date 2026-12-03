@@ -474,6 +474,100 @@ class MashboxLooperMcpTests(unittest.TestCase):
         )
         self.assertEqual(diff["mode"], "pair")
 
+    def test_05_live_api_tree_guarded_expand_mutation_matrix_and_cli(self) -> None:
+        port = self.server.server_address[1]
+        hp = f"127.0.0.1:{port}"
+
+        # 1. Live tree reflects already-replayed endpoints (passive/read-only)
+        tree = self.client.call_tool("ml_analyze", {"action": "tree"})
+        self.assertFalse(tree["active"])
+        self.assertGreaterEqual(tree["stats"]["visited_endpoints"], 4)
+        self.assertIn("127.0.0.1", tree["tree_text"])
+
+        # 2. expand rejects unsafe POST method
+        bad_expand = self.client.rpc(
+            "tools/call",
+            {"name": "ml_analyze", "arguments": {"action": "expand", "method": "POST"}},
+        )
+        self.assertTrue(bad_expand["result"]["isError"])
+
+        # 3. expand fails closed when scope is cleared
+        self.client.call_tool("ml_proxy", {"action": "set_scope", "rules": []})
+        no_scope_expand = self.client.rpc(
+            "tools/call",
+            {"name": "ml_analyze", "arguments": {"action": "expand"}},
+        )
+        self.assertTrue(no_scope_expand["result"]["isError"])
+        self.assertIn("fail-closed", no_scope_expand["result"]["content"][0]["text"])
+
+        # Re-enable scope for 127.0.0.1
+        self.client.call_tool("ml_proxy", {"action": "set_scope", "include": ["127.0.0.1"]})
+
+        # 4. Mutation-matrix replay over MCP
+        mm = self.client.call_tool(
+            "ml_replay",
+            {
+                "url": f"http://{hp}/api/v1/stores/{{id}}",
+                "mutate_ids": ["101", "102"],
+                "profiles": ["hpanel"],
+                "rate_limit_ms": 25,
+                "record": True,
+            },
+        )
+        self.assertEqual(mm["mode"], "mutation_matrix")
+        self.assertEqual(mm["count"], 2)
+
+        # 5. CLI replay --raw <file> and --mutate-ids + analyze tree
+        bin_path = _find_test_binary()
+        cli_db = str(Path(self.tmpdir.name) / "cli.db")
+        raw_file = Path(self.tmpdir.name) / "req.http"
+        raw_file.write_text(
+            f"GET /cli-raw-check HTTP/1.1\nHost: {hp}\nConnection: close\n\n",
+            encoding="utf-8",
+        )
+        p1 = subprocess.run(
+            [bin_path, "replay", "--project", cli_db, "--raw", str(raw_file), "--save", "--json"],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        j1 = json.loads(p1.stdout)
+        self.assertEqual(j1["exchange"]["status"], 200)
+        self.assertEqual(j1["exchange"]["path"], "/cli-raw-check")
+
+        p2 = subprocess.run(
+            [
+                bin_path,
+                "replay",
+                "--project",
+                cli_db,
+                "--url",
+                f"http://{hp}/api/v1/items/{{id}}",
+                "--mutate-ids",
+                "1,2,3",
+                "--rate-limit-ms",
+                "25",
+                "--save",
+                "--json",
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        j2 = json.loads(p2.stdout)
+        self.assertEqual(j2["mode"], "mutation_matrix")
+        self.assertEqual(j2["count"], 3)
+
+        p3 = subprocess.run(
+            [bin_path, "analyze", "--project", cli_db, "tree", "--json"],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        j3 = json.loads(p3.stdout)
+        self.assertEqual(j3["kind"], "tree")
+        self.assertGreaterEqual(j3["stats"]["visited_endpoints"], 2)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

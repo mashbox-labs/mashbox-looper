@@ -4,6 +4,7 @@ pub mod decode;
 pub mod passive;
 pub mod provenance;
 pub mod sitemap;
+pub mod tree;
 
 pub use decode::{
     decode_jwt, decompress_body, find_jwts_in_exchange, parse_graphql_request, parse_sse_events,
@@ -13,6 +14,10 @@ pub use passive::analyze_exchange;
 pub use provenance::{trace_provenance, ProvenanceHit, ProvenanceReport};
 pub use sitemap::{
     build_sitemap, extract_js_endpoints, infer_openapi, normalize_path, EndpointEntry, Sitemap,
+};
+pub use tree::{
+    canonicalize_path_with_params, ApiEndpointNode, FrontierCandidate, LiveApiTree, ObservedParam,
+    RankedTarget, TreeBranch, TreeSnapshot, TreeStats,
 };
 
 #[cfg(test)]

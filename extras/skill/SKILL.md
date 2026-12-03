@@ -53,17 +53,21 @@ ml_project({"action": "export_burp_xml", "path": "/tmp/session.xml"})
 ml_project({"action": "export_har", "path": "/tmp/session.har"})
 ```
 
-### 3. GraphQL, JWT & Passive Surface Mapping
+### 3. Live Self-Discovering API Tree, Guarded Expand & Surface Mapping
 ```json
+ml_analyze({"action": "tree", "host": "api.example.com", "limit": 25})
+ml_analyze({"action": "expand", "host": "api.example.com", "profile": "member", "method": "GET", "max_requests": 10})
 ml_history({"path_prefix": "/graphql", "limit": 20})
 ml_inspect({"id": 73, "decode_jwt": true, "decode_graphql": true})
 ml_analyze({"action": "sitemap", "host": "api.example.com"})
 ml_analyze({"action": "js_endpoints", "host": "api.example.com"})
 ml_analyze({"action": "openapi", "host": "api.example.com"})
 ```
+`tree` is strictly passive/read-only and updates automatically on every proxy capture and `ml_replay` (mining JSON hrefs, `Location`/`Link` headers, HTML/JS endpoints, and OpenAPI specs into an in-scope `unvisited_frontier`). `expand` is strictly opt-in, fail-closed on configured scope, and restricted to `GET`/`HEAD`/`OPTIONS` with rate/request caps.
 
-### 4. Breakpoints, Raw-Byte Replay & Provenance Tracing
+### 4. Path-ID Mutation Matrix, Breakpoints, Raw-Byte Replay & Provenance Tracing
 ```json
+ml_replay({"id": 42, "mutate_ids": ["101", "102", "999"], "profiles": ["admin", "member", "unauth"], "record": true})
 ml_proxy({"action": "breakpoints", "breakpoints": [{"host": "api.example.com", "path_prefix": "/v1/checkout", "phase": "request"}]})
 ml_proxy({"action": "resolve_breakpoint", "id": 1, "decision": "continue", "override": {"headers": {"X-Test": "1"}}})
 ml_replay({"raw": "GET /api/v1/me HTTP/1.1\r\nHost: api.example.com\r\nConnection: close\r\n\r\n", "record": true})
@@ -74,6 +78,9 @@ ml_analyze({"action": "trace", "id": 42, "value": "eyJhbGciOi..."})
 ```sh
 mashbox-looper launch --project ./session.mbxlooper.db https://app.example.com
 mashbox-looper ui --project ./session.mbxlooper.db
+mashbox-looper replay --raw req.http --profile member --save
+mashbox-looper replay --project ./session.mbxlooper.db 42 --mutate-ids 101,102,999 --profiles admin,unauth --save
+mashbox-looper analyze --project ./session.mbxlooper.db tree
 mashbox-looper trace --project ./session.mbxlooper.db 42
 mashbox-looper export --project ./session.mbxlooper.db curl 3
 mashbox-looper test ./repro.json

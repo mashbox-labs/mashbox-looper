@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Any
 
 SERVER_NAME = "mashbox-looper-mcp"
-SERVER_VERSION = "0.2.1"
+SERVER_VERSION = "0.3.0"
 MODERN_PROTOCOL = "2026-07-28"
 LEGACY_PROTOCOLS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 ALL_PROTOCOLS = (MODERN_PROTOCOL, *LEGACY_PROTOCOLS)
@@ -35,9 +35,9 @@ INSTRUCTIONS = (
     "Workflow: ml_proxy(action='start'|'status'|'set_scope'|'set_rules'|'breakpoints'|'resolve_breakpoint'; "
     "set_scope accepts include/exclude arrays OR rules:[{action:'include'|'exclude',pattern}]) -> "
     "ml_history(query/host/method/status/path_prefix/in_scope_only) -> ml_inspect(id) -> "
-    "ml_replay(id OR url+method/headers/body OR raw/raw_http1 string/object; profile/record/follow_redirects) -> "
+    "ml_replay(id OR url+method/headers/body/json OR raw/raw_http1; optional mutate_ids+profiles matrix) -> "
     "ml_diff(id_a+id_b or id+profiles) -> "
-    "ml_analyze(action='passive'|'sitemap'|'js_endpoints'|'openapi'|'trace') -> "
+    "ml_analyze(action='tree'|'expand'|'passive'|'sitemap'|'js_endpoints'|'openapi'|'trace') -> "
     "ml_project(action='stats'|'tag'|'note'|'profile_set'|'finding_add'|'finding_list'|'export_har'|'import_har'|'import_burp')."
 )
 
@@ -129,9 +129,9 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "ml_replay",
         "description": (
-            "Replay an HTTP request. 3 simple modes: "
+            "Replay an HTTP request or run a path-ID x profile mutation matrix. 3 simple modes: "
             "(1) Structured: {\"url\":\"https://api.example.com/v1/me\",\"method\":\"GET\",\"headers\":{\"Accept\":\"application/json\"},\"record\":true}; "
-            "(2) Captured ID: {\"id\":42,\"profile\":\"user\",\"record\":true}; "
+            "(2) Captured ID (optional path/header overrides or mutate_ids): {\"id\":42,\"mutate_ids\":[\"101\",\"102\"],\"profiles\":[\"user\",\"unauth\"],\"record\":true}; "
             "(3) Raw HTTP/1.1: {\"raw\":\"GET /v1/me HTTP/1.1\\r\\nHost: api.example.com\\r\\n\\r\\n\",\"record\":true} "
             "(CRLF or LF; Host/TLS auto-detected; raw_http1 and {host,port,use_tls,raw} object or JSON string also accepted)."
         ),
@@ -140,9 +140,11 @@ TOOLS: list[dict[str, Any]] = [
             "properties": {
                 "id": {"type": "integer", "description": "Captured exchange ID to replay (optional)."},
                 "url": {"type": "string", "description": "Full http(s):// URL for structured replay."},
+                "path": {"type": "string", "description": "Optional path override (e.g. /api/v1/stores/102)."},
                 "method": {"type": "string", "description": "HTTP method (default GET)."},
-                "headers": {"type": "object", "description": "Header map {Name: Value}."},
+                "headers": {"description": "Header map {Name: Value} or array of 'Name: Value' strings."},
                 "body": {"type": "string", "description": "UTF-8 request body."},
+                "json": {"description": "JSON request body (auto-serializes + sets Content-Type: application/json)."},
                 "raw": {
                     "description": "Raw HTTP/1.1 string (CRLF or LF, Host auto-detected) or {host,port,use_tls,raw} object/JSON string.",
                 },
@@ -153,6 +155,19 @@ TOOLS: list[dict[str, Any]] = [
                 "port": {"type": "integer", "description": "Optional target port override (default 443/80)."},
                 "use_tls": {"type": "boolean", "description": "Optional TLS override (default true unless http:// or port 80)."},
                 "profile": {"type": "string", "description": "Saved session profile name."},
+                "profiles": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Session profiles for mutation-matrix sweep alongside mutate_ids.",
+                },
+                "mutate_ids": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Path ID/placeholder values to sweep (auto-replaces {id}/{uuid}/{hex} or last ID segment; hard cap 50 requests).",
+                },
+                "mutate_target": {"type": "string", "description": "Optional exact substring in path to swap during mutate_ids."},
+                "max_requests": {"type": "integer", "description": "Max mutation-matrix requests (default 25, hard cap 50)."},
+                "rate_limit_ms": {"type": "integer", "description": "Delay between matrix requests in ms (default 50, min 25)."},
                 "follow_redirects": {"type": "boolean", "description": "Follow 3xx redirects (default false)."},
                 "record": {"type": "boolean", "description": "Save replayed exchange to project store (alias: save)."},
                 "save": {"type": "boolean", "description": "Alias for record."},
@@ -178,22 +193,34 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "ml_analyze",
-        "description": "Passive checks, sitemap, JS endpoints, OpenAPI 3.0 inference, or data-flow trace.",
+        "description": (
+            "Live self-discovering API tree (action='tree', passive/read-only, auto-updated from proxy+replay "
+            "with ranked IDOR/auth_boundary/unvisited_frontier targets + ready-to-paste ml_replay calls), "
+            "guarded frontier probe (action='expand', fail-closed on scope, GET/HEAD/OPTIONS only, rate-capped), "
+            "passive checks, sitemap, JS endpoints, OpenAPI 3.0 inference, or data-flow trace."
+        ),
         "inputSchema": {
             "type": "object",
             "properties": {
                 "action": {
                     "type": "string",
-                    "enum": ["passive", "sitemap", "js_endpoints", "openapi", "trace"],
+                    "enum": ["tree", "expand", "passive", "sitemap", "js_endpoints", "openapi", "trace"],
                 },
                 "host": {"type": "string"},
                 "id": {"type": "integer"},
                 "value": {"type": "string", "description": "Optional value for trace."},
                 "limit": {"type": "integer"},
+                "active": {"type": "boolean", "description": "For tree: default false (strictly passive)."},
+                "profile": {"type": "string", "description": "Optional session profile for expand or replay suggestions."},
+                "method": {"type": "string", "enum": ["GET", "HEAD", "OPTIONS"], "description": "Safe read-only method for expand (default GET)."},
+                "max_requests": {"type": "integer", "description": "Max probes for expand (default 10, hard cap 50)."},
+                "rate_limit_ms": {"type": "integer", "description": "Pacing delay in ms for expand (default 100, min 50)."},
+                "record": {"type": "boolean", "description": "Persist expand probe responses to store (default true)."},
+                "accept_invalid_certs": {"type": "boolean"},
             },
             "required": ["action"],
         },
-        "annotations": {"readOnlyHint": True},
+        "annotations": {"readOnlyHint": False},
     },
     {
         "name": "ml_project",
@@ -301,13 +328,33 @@ class LooperDaemon:
         self.project_path = _resolve_project_path()
         self.proc: subprocess.Popen[str] | None = None
         self.req_id = 0
+        self._bin_path: str | None = None
+        self._bin_sig: tuple[int, int, int] | None = None
+        self._proxy_running = False
 
     def alive(self) -> bool:
         return self.proc is not None and self.proc.poll() is None
 
+    @staticmethod
+    def _stat_sig(path: str) -> tuple[int, int, int] | None:
+        try:
+            st = os.stat(path)
+            return (st.st_dev, st.st_ino, st.st_mtime_ns)
+        except OSError:
+            return None
+
+    def _binary_changed_on_disk(self) -> bool:
+        if not self._bin_path or self._bin_sig is None:
+            return False
+        cur = self._stat_sig(self._bin_path)
+        return cur is not None and cur != self._bin_sig
+
     def _start(self) -> None:
         self.close()
         bin_path = _find_binary()
+        self._bin_path = bin_path
+        self._bin_sig = self._stat_sig(bin_path)
+        self._proxy_running = False
         cmd = [bin_path, "serve", "--project", self.project_path]
         self.proc = subprocess.Popen(
             cmd,
@@ -323,6 +370,9 @@ class LooperDaemon:
 
     def _ensure_started(self) -> None:
         if not self.alive():
+            self._start()
+        elif not self._proxy_running and self._binary_changed_on_disk():
+            # Gracefully recycle idle daemon when binary was atomically updated on disk
             self._start()
 
     def close(self) -> None:
@@ -404,7 +454,14 @@ class LooperDaemon:
                     code = "error"
                     msg = str(err or "unknown daemon error")
                 raise DaemonOpError(code, msg)
-            return resp.get("result")
+            result = resp.get("result")
+            if op == "proxy_start" and isinstance(result, dict):
+                self._proxy_running = bool(result.get("running"))
+            elif op == "proxy_stop":
+                self._proxy_running = False
+            elif op == "proxy_status" and isinstance(result, dict) and "running" in result:
+                self._proxy_running = bool(result.get("running"))
+            return result
         raise last_err or RuntimeError("daemon call failed")
 
 
@@ -451,8 +508,10 @@ def _handle_tool(daemon: LooperDaemon, name: str, args: dict[str, Any]) -> str:
 
     if name == "ml_analyze":
         action = args.get("action")
-        if action not in ("passive", "sitemap", "js_endpoints", "openapi", "trace"):
-            raise ValueError("ml_analyze requires action in ('passive', 'sitemap', 'js_endpoints', 'openapi', 'trace')")
+        if action not in ("tree", "explore", "expand", "passive", "sitemap", "js_endpoints", "openapi", "trace"):
+            raise ValueError(
+                "ml_analyze requires action in ('tree', 'expand', 'passive', 'sitemap', 'js_endpoints', 'openapi', 'trace')"
+            )
         params = {k: v for k, v in args.items() if v is not None}
         res = daemon.call("analyze", params)
         return json.dumps(res, indent=2)

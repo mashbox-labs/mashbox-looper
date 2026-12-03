@@ -13,3 +13,4 @@ base64 = { workspace = true }
 flate2 = { workspace = true }
 brotli = { workspace = true }
 chrono = { workspace = true }
+url = { workspace = true }
