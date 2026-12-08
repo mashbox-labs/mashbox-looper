@@ -1,4 +1,4 @@
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, NaiveDateTime, Utc};
 use looper_core::{CookieEntry, HeaderPair, HttpExchange, SessionProfile};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -157,15 +157,37 @@ pub fn parse_set_cookie(raw: &str) -> Option<ParsedSetCookie> {
 }
 
 fn parse_http_date_ms(expires: &str) -> Option<i64> {
-    if let Ok(parsed) = DateTime::parse_from_rfc2822(expires) {
+    let trimmed = expires.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(parsed) = DateTime::parse_from_rfc2822(trimmed) {
         return Some(parsed.with_timezone(&Utc).timestamp_millis());
     }
-    let normalized = expires.replace('-', " ");
-    if let Ok(parsed) = DateTime::parse_from_rfc2822(&normalized) {
+    if let Ok(parsed) = DateTime::parse_from_rfc3339(trimmed) {
         return Some(parsed.with_timezone(&Utc).timestamp_millis());
     }
-    if let Ok(parsed) = DateTime::parse_from_rfc3339(expires) {
-        return Some(parsed.with_timezone(&Utc).timestamp_millis());
+    // RFC 6265 / IMF-fixdate / Netscape dates (also tolerant of mismatched weekday names)
+    let without_day = match trimmed.split_once(',') {
+        Some((_, rest)) => rest.trim(),
+        None => trimmed,
+    };
+    let clean = without_day
+        .trim_end_matches("GMT")
+        .trim_end_matches("gmt")
+        .trim_end_matches("UTC")
+        .trim_end_matches("utc")
+        .trim()
+        .replace('-', " ");
+    for fmt in [
+        "%d %b %Y %H:%M:%S",
+        "%d %B %Y %H:%M:%S",
+        "%d %b %y %H:%M:%S",
+        "%b %d %H:%M:%S %Y",
+    ] {
+        if let Ok(naive) = NaiveDateTime::parse_from_str(&clean, fmt) {
+            return Some(naive.and_utc().timestamp_millis());
+        }
     }
     None
 }
@@ -1035,5 +1057,11 @@ mod tests {
         assert_eq!(p2.cookies[0].name, "sess");
         assert_eq!(p2.cookies[0].value, "foo+bar%3D");
         assert!(p2.cookies[0].http_only);
+
+        // Expires= HTTP-date parsing (RFC 7231 / Netscape dash-date / mismatched weekday tolerance)
+        let exp1 = parse_set_cookie("tok=v1; Path=/; Expires=Wed, 21 Oct 2035 07:28:00 GMT").unwrap();
+        assert!(exp1.expires_ms.is_some());
+        let exp2 = parse_set_cookie("tok=v2; Path=/; Expires=Thu, 01-Jan-1970 00:00:00 GMT").unwrap();
+        assert!(exp2.deleted);
     }
 }

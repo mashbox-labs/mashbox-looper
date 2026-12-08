@@ -267,6 +267,30 @@ pub fn apply_output_control(
 
     let res_bytes = decompress_body(&ex.res_body, ex.res_header("content-encoding"));
 
+    // 1b. If caller explicitly asked for body_to_file=true, always spill the raw body even when
+    // combined with select_json or preview_mode so they get both the compact view and disk path.
+    if ctrl.body_to_file && !res_bytes.is_empty() {
+        let digest = sha256_hex(&res_bytes);
+        let short = &digest[..12];
+        let ext = guess_ext(ex.content_type.as_deref());
+        let fname = if ex.id > 0 {
+            format!("ex-{}-{short}.{ext}", ex.id)
+        } else {
+            format!("ex-{}-{short}.{ext}", ex.timestamp_ms)
+        };
+        if std::fs::create_dir_all(bodies_dir).is_ok() {
+            let fpath = bodies_dir.join(fname);
+            if std::fs::write(&fpath, &res_bytes).is_ok() {
+                map.insert(
+                    "res_body_file".to_string(),
+                    Value::String(fpath.display().to_string()),
+                );
+                map.insert("res_body_sha256".to_string(), Value::String(digest));
+                map.insert("res_body_spilled".to_string(), Value::Bool(true));
+            }
+        }
+    }
+
     // 2. JSONPath projection (#10)
     if let Some(ref sel_val) = ctrl.select_json {
         let paths = parse_selector_list(sel_val);

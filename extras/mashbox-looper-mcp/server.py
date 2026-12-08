@@ -289,6 +289,7 @@ TOOLS: list[dict[str, Any]] = [
                         "profile_delete",
                         "flow_save",
                         "flow_list",
+                        "flow_inspect",
                         "flow_delete",
                         "finding_add",
                         "finding_list",

@@ -42,15 +42,19 @@ The 7-tool MCP schema is self-describing (`ml_proxy`, `ml_history`, `ml_inspect`
      "record": true
    })
    ```
-   Inspect cookie jar + expiry/JWT `exp`, import from browser cookies, or save a chain as a reusable flow:
+   Inspect cookie jar + expiry/JWT `exp`, import from browser cookies, or save a dynamic chain as a reusable flow:
    ```json
    ml_project({"action": "cookies_list", "name": "alice"})
    ml_project({"action": "profile_import", "name": "alice", "cookies": [...]})
    ml_project({"action": "profile_export", "name": "alice", "path": "/tmp/alice-session.json"})
    ml_project({"action": "profile_from_exchange", "id": 42, "name": "alice"})
-   ml_project({"action": "flow_save", "name": "login", "exchange_ids": [10, 11, 12]})
+   ml_project({"action": "flow_save", "name": "login", "steps": [
+     {"name": "csrf", "url": "https://api.example.com/auth/csrf", "extract": {"nonce": "json:$.nonce"}},
+     {"name": "login", "url": "https://api.example.com/auth/login", "method": "POST", "json": {"user": "alice", "nonce": "{{nonce}}"}}
+   ]})
    ml_replay({"flow": "login", "profile": "alice"})
    ```
+   (Use `steps` in `flow_save` whenever nonces/tokens rotate or redirects happen; `exchange_ids` replays static captured requests.)
 4. **Transport & Raw Control:**
    - Form / multipart / gzip / raw binary: `form: {...}`, `multipart: [{"name":"file","filename":"a.txt","value":"hi"}]`, `gzip_body: true`, `body_base64: "..."`.
    - Slow hosts & flaky endpoints: `timeout_ms: 120000`, `retries: 2`, `retry_backoff_ms: 500`.

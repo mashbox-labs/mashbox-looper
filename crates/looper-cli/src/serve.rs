@@ -2096,18 +2096,45 @@ impl DaemonState {
                 let summaries: Vec<Value> = flows
                     .into_iter()
                     .map(|f| {
-                        let count = serde_json::from_str::<Vec<Value>>(&f.steps_json)
-                            .map(|v| v.len())
-                            .unwrap_or(0);
+                        let parsed = serde_json::from_str::<Vec<Value>>(&f.steps_json)
+                            .unwrap_or_default();
+                        let step_names: Vec<String> = parsed
+                            .iter()
+                            .enumerate()
+                            .map(|(i, s)| {
+                                s.get("name")
+                                    .and_then(Value::as_str)
+                                    .map(str::to_string)
+                                    .unwrap_or_else(|| format!("step-{}", i + 1))
+                            })
+                            .collect();
                         json!({
                             "name": f.name,
                             "description": f.description,
-                            "step_count": count,
+                            "step_count": parsed.len(),
+                            "step_names": step_names,
                             "created_at_ms": f.created_at_ms,
                         })
                     })
                     .collect();
                 Ok(json!({ "flows": summaries }))
+            }
+            "flow_inspect" | "flow_get" => {
+                #[derive(Deserialize)]
+                struct P {
+                    name: String,
+                }
+                let p: P = parse_params(params)?;
+                let flow = self.store.get_flow(&p.name)?.ok_or_else(|| {
+                    LooperError::Store(format!("saved flow '{}' not found", p.name))
+                })?;
+                let steps: Value = serde_json::from_str(&flow.steps_json).unwrap_or(Value::Array(vec![]));
+                Ok(json!({
+                    "name": flow.name,
+                    "description": flow.description,
+                    "created_at_ms": flow.created_at_ms,
+                    "steps": steps,
+                }))
             }
             "flow_delete" => {
                 #[derive(Deserialize)]
