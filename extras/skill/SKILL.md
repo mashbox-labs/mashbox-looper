@@ -1,93 +1,92 @@
 ---
 name: mashbox-looper
-description: Optional workflow guide for the 7-tool mashbox-looper MCP server (HTTP/S + HTTP/2 ALPN, WebSocket & SSE proxy, SQLite FTS5 search, raw-byte HTTP/1.1 repeater, multi-role auth-matrix diffing, passive analysis, data-flow tracing, and cURL/Markdown/HAR/Burp export). Load only when you want compact recipes on top of the self-describing MCP schema.
+description: Optional workflow guide for the 7-tool mashbox-looper MCP server (HTTP/S + HTTP/2, WebSocket & SSE proxy, persistent byte-exact cookie jars, multi-step chains & flows, response projection/body-to-file, browser proxy bridge, FTS5 + header search, raw-byte replay, auth-matrix diffing, and cURL/HAR/Burp export). Load only when you want compact recipes on top of the self-describing MCP schema.
 ---
 
 # mashbox-looper Agent Workflow
 
 The 7-tool MCP schema is self-describing (`ml_proxy`, `ml_history`, `ml_inspect`, `ml_replay`, `ml_diff`, `ml_analyze`, `ml_project`). This optional skill captures the highest-leverage recipes.
 
-## Core 4-Step Loop
+## Core Loop
 
-1. **Start proxy & scope** (loopback `127.0.0.1:8080` by default):
+1. **Start proxy, scope & politeness** (loopback `127.0.0.1:8080` by default):
    ```json
    ml_proxy({"action": "start", "listen": "127.0.0.1:8080"})
    ml_proxy({"action": "set_scope", "include": ["api.example.com"], "exclude": ["cdn.example.com"]})
+   ml_proxy({"action": "set_rate_limit", "host": "api.example.com", "min_interval_ms": 200, "max_concurrency": 2})
    ```
-2. **Search & inspect** with FTS5 or structured filters:
+   **Browser Bridge (auto-capture real browser traffic through Looper):**
+   Start `ml_proxy(action="start")`, then open a browser window routed through Looper:
    ```json
-   ml_history({"host": "api.example.com", "in_scope_only": true, "limit": 25})
-   ml_inspect({"id": 42, "decode_jwt": true, "decode_graphql": true, "include_ws": true})
+   browser_session({"action": "open", "session": "capture", "proxy": "looper", "url": "https://app.example.com"})
    ```
-3. **Replay & diff across roles** (structured `url`, captured `id`, or `raw` HTTP/1.1):
+2. **Search & inspect** (FTS5, header values, projection, preview modes, body-to-file):
    ```json
-   ml_replay({"url": "https://api.example.com/v1/me", "method": "GET", "headers": {"Accept": "application/json"}, "record": true})
-   ml_replay({"id": 42, "headers": {"X-Debug": "1"}, "record": true})
-   ml_diff({"id_a": 42, "id_b": 43})
+   ml_history({"host": "api.example.com", "header_name": "Set-Cookie", "in_scope_only": true, "limit": 25})
+   ml_inspect({"id": 42, "select_json": ["$.user.id", "$.roles"], "select_headers": ["set-cookie", "location"]})
+   ml_inspect({"id": 43, "preview_mode": "text", "preview_bytes": 1500})
    ```
-4. **Analyze, record findings & export repros**:
+   Responses larger than `32768` bytes automatically spill to disk (`res_body_file` + `res_body_sha256` + preview); pass `body_to_file: true` or `body_to_file_bytes: 0` to override.
+3. **Persistent Sessions & Multi-Step Chains (ON by default):**
+   Passing `profile` on `ml_replay` automatically sends stored byte-exact cookies/headers and saves any `Set-Cookie` changes (including across `follow_redirects: true` hops) back into the profile:
    ```json
-   ml_analyze({"action": "passive", "host": "api.example.com"})
-   ml_project({"action": "finding_add", "id": 42, "name": "Missing object-level auth check", "severity": "high", "value": "Unauthenticated replay returned admin invoice payload."})
+   ml_replay({
+     "profile": "alice",
+     "follow_redirects": true,
+     "steps": [
+       {"name": "csrf", "url": "https://api.example.com/auth/csrf", "extract": {"nonce": "json:$.nonce"}},
+       {"name": "login", "url": "https://api.example.com/auth/login", "method": "POST", "json": {"user": "alice", "nonce": "{{nonce}}"}},
+       {"name": "me", "url": "https://api.example.com/v1/me", "select_json": "$.account"}
+     ],
+     "tags": ["login-flow"],
+     "record": true
+   })
    ```
+   Inspect cookie jar + expiry/JWT `exp`, import from browser cookies, or save a chain as a reusable flow:
+   ```json
+   ml_project({"action": "cookies_list", "name": "alice"})
+   ml_project({"action": "profile_import", "name": "alice", "cookies": [...]})
+   ml_project({"action": "profile_export", "name": "alice", "path": "/tmp/alice-session.json"})
+   ml_project({"action": "profile_from_exchange", "id": 42, "name": "alice"})
+   ml_project({"action": "flow_save", "name": "login", "exchange_ids": [10, 11, 12]})
+   ml_replay({"flow": "login", "profile": "alice"})
+   ```
+4. **Transport & Raw Control:**
+   - Form / multipart / gzip / raw binary: `form: {...}`, `multipart: [{"name":"file","filename":"a.txt","value":"hi"}]`, `gzip_body: true`, `body_base64: "..."`.
+   - Slow hosts & flaky endpoints: `timeout_ms: 120000`, `retries: 2`, `retry_backoff_ms: 500`.
+   - Separate `Host` header vs TLS `sni` vs TCP `connect_host`, plus `http2: true`.
+   - Keep history clean: `record: false` (default on replay unless set) or attach `tags: ["probe"]` when `record: true`.
 
-## Recipes
+## High-Leverage Recipes
 
-### 1. Multi-Role Auth-Matrix Diffing (with `strip_headers`)
-Create role profiles once—use `strip_headers` for an `unauth` profile so auth headers/cookies from the base exchange are actually removed—then run `ml_diff` in one call:
+### 1. Multi-Role Auth-Matrix Diffing (Req + Res Headers & Body)
 ```json
 ml_project({"action": "profile_set", "name": "admin", "headers": {"Authorization": "Bearer <admin_token>"}})
 ml_project({"action": "profile_set", "name": "member", "headers": {"Authorization": "Bearer <member_token>"}})
 ml_project({"action": "profile_set", "name": "unauth", "strip_headers": ["Authorization", "Cookie"]})
 ml_diff({"id": 108, "profiles": ["admin", "member", "unauth"], "ignore_headers": ["date", "x-request-id"]})
 ```
-If `member` or `unauth` matches `admin`, log a finding with `finding_add` and export a reproducible PoC below.
 
-### 2. Export Reproducible PoCs (`export_curl`, `export_markdown`, `export_raw_http`, `export_burp_xml`, `export_har`)
-Turn any captured or replayed exchange ID directly into a cURL command or Markdown report snippet:
+### 2. Export Reproducible PoCs (including Cookies)
 ```json
 ml_project({"action": "export_curl", "id": 108})
+ml_project({"action": "export_curl", "id": 108, "profile": "alice"})
 ml_project({"action": "export_markdown", "id": 108})
 ml_project({"action": "export_raw_http", "id": 108})
 ml_project({"action": "export_burp_xml", "path": "/tmp/session.xml"})
 ml_project({"action": "export_har", "path": "/tmp/session.har"})
 ```
 
-### 3. Live Self-Discovering API Tree, Guarded Expand & Surface Mapping
+### 3. Live Self-Discovering API Tree & Mutation Matrix
 ```json
 ml_analyze({"action": "tree", "host": "api.example.com", "limit": 25})
 ml_analyze({"action": "expand", "host": "api.example.com", "profile": "member", "method": "GET", "max_requests": 10})
-ml_history({"path_prefix": "/graphql", "limit": 20})
-ml_inspect({"id": 73, "decode_jwt": true, "decode_graphql": true})
-ml_analyze({"action": "sitemap", "host": "api.example.com"})
-ml_analyze({"action": "js_endpoints", "host": "api.example.com"})
-ml_analyze({"action": "openapi", "host": "api.example.com"})
-```
-`tree` is strictly passive/read-only and updates automatically on every proxy capture and `ml_replay` (mining JSON hrefs, `Location`/`Link` headers, HTML/JS endpoints, and OpenAPI specs into an in-scope `unvisited_frontier`). `expand` is strictly opt-in, fail-closed on configured scope, and restricted to `GET`/`HEAD`/`OPTIONS` with rate/request caps.
-
-### 4. Path-ID Mutation Matrix, Breakpoints, Raw-Byte Replay & Provenance Tracing
-```json
 ml_replay({"id": 42, "mutate_ids": ["101", "102", "999"], "profiles": ["admin", "member", "unauth"], "record": true})
-ml_proxy({"action": "breakpoints", "breakpoints": [{"host": "api.example.com", "path_prefix": "/v1/checkout", "phase": "request"}]})
-ml_proxy({"action": "resolve_breakpoint", "id": 1, "decision": "continue", "override": {"headers": {"X-Test": "1"}}})
-ml_replay({"raw": "GET /api/v1/me HTTP/1.1\r\nHost: api.example.com\r\nConnection: close\r\n\r\n", "record": true})
 ml_analyze({"action": "trace", "id": 42, "value": "eyJhbGciOi..."})
-```
-
-### 5. CLI Extras
-```sh
-mashbox-looper launch --project ./session.mbxlooper.db https://app.example.com
-mashbox-looper ui --project ./session.mbxlooper.db
-mashbox-looper replay --raw req.http --profile member --save
-mashbox-looper replay --project ./session.mbxlooper.db 42 --mutate-ids 101,102,999 --profiles admin,unauth --save
-mashbox-looper analyze --project ./session.mbxlooper.db tree
-mashbox-looper trace --project ./session.mbxlooper.db 42
-mashbox-looper export --project ./session.mbxlooper.db curl 3
-mashbox-looper test ./repro.json
 ```
 
 ## Token-Efficiency Tips
 
-- Filter with `ml_history` (`host`, `status`, `path_prefix`, `in_scope_only: true`, `limit`) before calling `ml_inspect`.
-- Pass `max_body_bytes` on `ml_inspect` for large HTML or JS bundles.
-- Use `ml_diff` with `profiles` instead of separate `ml_replay` calls per role, and pass `ignore_headers` to suppress noisy headers.
+- Filter with `ml_history` (`host`, `status`, `path_prefix`, `header_name`/`header_value`, `tag`, `in_scope_only: true`, `limit`) before calling `ml_inspect`.
+- Use `select_json`, `select_headers`, and `preview_mode` (`head_tail` | `text` | `headers_only`) on both `ml_inspect` and `ml_replay` so large pages come back tiny.
+- Use `steps` or saved `flow` to run multi-step login/CSRF chains in a single tool call.

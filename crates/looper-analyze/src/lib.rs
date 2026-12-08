@@ -118,6 +118,29 @@ mod tests {
         assert_eq!(found[0].sub.as_deref(), Some("user-42"));
         assert_eq!(found[0].source.as_deref(), Some("req.header.authorization"));
         assert_eq!(found[1].alg.as_deref(), Some("none"));
+
+        // Regression test (#17): exact payload preservation ("O9", base64url '-'/'_', '=' and '%3D' padding, URL paths)
+        let hdr_padded = base64::engine::general_purpose::URL_SAFE
+            .encode(br#"{"alg":"RS256","typ":"JWT"}"#);
+        let pay_padded = base64::engine::general_purpose::URL_SAFE
+            .encode(br#"{"code":"O9","flag":"aO9b","other":"abO9","exp":2000000000}"#);
+        let tok_padded = format!("{hdr_padded}.{pay_padded}.sig_1-2==");
+        let d_pad = decode_jwt(&tok_padded).expect("padded jwt should decode");
+        assert_eq!(d_pad.payload["code"], "O9");
+        assert_eq!(d_pad.payload["flag"], "aO9b");
+        assert_eq!(d_pad.payload["other"], "abO9");
+
+        // URL-encoded %3D padding and path prefix must not corrupt header
+        let hdr_pct = hdr_padded.replace('=', "%3D");
+        let pay_pct = pay_padded.replace('=', "%3d");
+        let d_pct = decode_jwt(&format!("{hdr_pct}.{pay_pct}.sig")).expect("pct-padded jwt");
+        assert_eq!(d_pct.payload["code"], "O9");
+
+        let mut ex_url = sample_exchange(2, "GET", &format!("/v1/verify/{tok_padded}"));
+        ex_url.res_body = format!(r#"{{"url":"https://api.example.com/tok/{tok_padded}"}}"#).into_bytes();
+        let found_url = find_jwts_in_exchange(&ex_url);
+        assert_eq!(found_url.len(), 1);
+        assert_eq!(found_url[0].payload["code"], "O9");
         assert_eq!(found[1].source.as_deref(), Some("res.body"));
     }
 

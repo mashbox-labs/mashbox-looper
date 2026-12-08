@@ -1418,6 +1418,7 @@ mod tests {
                     "Bearer admin-secret-tok".to_string(),
                 )]),
                 remove_headers: Vec::new(),
+                cookies: Vec::new(),
             },
             SessionProfile {
                 name: "member".to_string(),
@@ -1427,6 +1428,7 @@ mod tests {
                     "Bearer member-secret-tok".to_string(),
                 )]),
                 remove_headers: Vec::new(),
+                cookies: Vec::new(),
             },
         ];
 

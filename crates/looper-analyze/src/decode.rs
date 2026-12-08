@@ -1,5 +1,6 @@
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use base64::Engine;
+use base64::engine::general_purpose::{GeneralPurpose, GeneralPurposeConfig};
+use base64::engine::DecodePaddingMode;
+use base64::{alphabet, Engine};
 use flate2::read::{DeflateDecoder, GzDecoder, ZlibDecoder};
 use looper_core::HttpExchange;
 use regex::Regex;
@@ -83,11 +84,50 @@ pub struct DecodedJwt {
 }
 
 fn decode_b64url_json(segment: &str) -> Option<Value> {
-    let trimmed = segment.trim_end_matches('=');
+    // Strip standard '=' padding and any URL-encoded '%3D'/'%3d' padding without altering payload bytes.
+    let mut trimmed = segment.trim();
+    loop {
+        if let Some(s) = trimmed.strip_suffix('=') {
+            trimmed = s;
+        } else if let Some(s) = trimmed.strip_suffix("%3D").or_else(|| trimmed.strip_suffix("%3d")) {
+            trimmed = s;
+        } else {
+            break;
+        }
+    }
     if trimmed.is_empty() {
         return None;
     }
-    let bytes = URL_SAFE_NO_PAD.decode(trimmed).ok()?;
+
+    static URL_SAFE_FLEX: OnceLock<GeneralPurpose> = OnceLock::new();
+    let url_engine = URL_SAFE_FLEX.get_or_init(|| {
+        GeneralPurpose::new(
+            &alphabet::URL_SAFE,
+            GeneralPurposeConfig::new()
+                .with_decode_padding_mode(DecodePaddingMode::Indifferent)
+                .with_decode_allow_trailing_bits(true),
+        )
+    });
+
+    static STD_FLEX: OnceLock<GeneralPurpose> = OnceLock::new();
+    let std_engine = STD_FLEX.get_or_init(|| {
+        GeneralPurpose::new(
+            &alphabet::STANDARD,
+            GeneralPurposeConfig::new()
+                .with_decode_padding_mode(DecodePaddingMode::Indifferent)
+                .with_decode_allow_trailing_bits(true),
+        )
+    });
+
+    let bytes = if trimmed.contains('+') || trimmed.contains('/') {
+        std_engine.decode(trimmed).ok()?
+    } else {
+        url_engine
+            .decode(trimmed)
+            .or_else(|_| std_engine.decode(trimmed))
+            .ok()?
+    };
+
     let val: Value = serde_json::from_slice(&bytes).ok()?;
     if val.is_object() {
         Some(val)
@@ -147,7 +187,7 @@ pub fn decode_jwt(token: &str) -> Option<DecodedJwt> {
 fn jwt_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"([A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]*)")
+        Regex::new(r"([A-Za-z0-9_-]{4,}={0,2}\.[A-Za-z0-9_-]{4,}={0,2}\.[A-Za-z0-9_-]*={0,2})")
             .expect("valid jwt regex")
     })
 }

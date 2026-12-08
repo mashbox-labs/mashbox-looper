@@ -1,3 +1,7 @@
+use crate::features::{
+    apply_output_control, extract_var_from_exchange, render_template, render_value_templates,
+    HostRateLimiter, OutputControl,
+};
 use base64::Engine;
 use chrono::Utc;
 use looper_analyze::{
@@ -6,16 +10,19 @@ use looper_analyze::{
     parse_sse_events, trace_provenance, LiveApiTree,
 };
 use looper_core::{
-    is_in_scope, Finding, HeaderPair, HistoryFilter, HttpExchange, LooperError, MatchReplaceRule,
-    Result, ScopeRule, SessionProfile, Severity,
+    is_in_scope, CookieEntry, Finding, HeaderPair, HistoryFilter, HttpExchange, LooperError,
+    MatchReplaceRule, Result, SavedFlow, ScopeRule, SessionProfile, Severity,
 };
 use looper_proxy::{
     BreakpointRule, CapturedEvent, CertificateAuthority, InterceptDecision, ProxyConfig,
     ProxyHandle, ProxyServer,
 };
 use looper_replay::{
-    apply_session_profile, diff_exchanges, run_auth_matrix, ExchangeDiff, ReplayClient,
-    ReplayOverrides, ReplayRequest,
+    apply_session_profile, apply_set_cookies_to_headers, apply_set_cookies_to_profile_with_origin,
+    diff_exchanges, encode_form_urlencoded, encode_multipart_form,
+    extract_auth_profile_from_exchange, extract_set_cookies, format_cookie_header, gzip_bytes,
+    import_profile_payload, inspect_profile_session, parse_cookie_header, run_auth_matrix,
+    ExchangeDiff, MultipartPart, ParsedSetCookie, ReplayClient, ReplayOverrides, ReplayRequest,
 };
 use looper_store::{export_burp_xml, export_curl, export_markdown, export_raw_http, LooperStore};
 use serde::{Deserialize, Serialize};
@@ -83,21 +90,29 @@ struct RunningProxy {
 pub struct DaemonState {
     store: Arc<LooperStore>,
     default_ca_dir: PathBuf,
+    bodies_dir: PathBuf,
     proxy: Option<RunningProxy>,
     breakpoint_rules: Vec<BreakpointRule>,
     live_tree: Arc<RwLock<LiveApiTree>>,
+    host_limits: Arc<HostRateLimiter>,
 }
 
 impl DaemonState {
     pub fn new(store: Arc<LooperStore>, default_ca_dir: PathBuf) -> Self {
         let live_tree = Arc::new(RwLock::new(LiveApiTree::new()));
         let _ = sync_live_tree_from_store(&store, &live_tree);
+        let bodies_dir = default_ca_dir
+            .parent()
+            .unwrap_or(default_ca_dir.as_path())
+            .join("bodies");
         Self {
             store,
             default_ca_dir,
+            bodies_dir,
             proxy: None,
             breakpoint_rules: Vec::new(),
             live_tree,
+            host_limits: Arc::new(HostRateLimiter::new()),
         }
     }
 
@@ -116,6 +131,7 @@ impl DaemonState {
             "proxy_status" => self.op_proxy_status(),
             "proxy_set_scope" => self.op_proxy_set_scope(req.params),
             "proxy_set_rules" => self.op_proxy_set_rules(req.params),
+            "proxy_set_rate_limit" => self.op_proxy_set_rate_limit(req.params),
             "proxy_breakpoints" => self.op_proxy_breakpoints(req.params),
             "proxy_resolve_breakpoint" => self.op_proxy_resolve_breakpoint(req.params),
             "history" => self.op_history(req.params),
@@ -206,10 +222,13 @@ impl DaemonState {
             recorder_task,
         });
 
+        let proxy_url = format!("http://{addr}");
         Ok(json!({
             "running": true,
             "listen": addr.to_string(),
+            "proxy_url": proxy_url,
             "ca_cert_path": ca_cert_path.map(|p| p.display().to_string()),
+            "browser_bridge_hint": format!("browser_session(action='open', proxy='{proxy_url}') or proxy='looper'"),
         }))
     }
 
@@ -232,22 +251,52 @@ impl DaemonState {
     fn op_proxy_status(&self) -> Result<Value> {
         let scope_rules = self.store.load_scope_rules()?;
         let match_rules = self.store.load_match_rules()?;
+        let rate_limits = self.host_limits.list_policies();
         match &self.proxy {
             Some(running) => Ok(json!({
                 "running": true,
                 "listen": running.addr.to_string(),
+                "proxy_url": format!("http://{}", running.addr),
                 "ca_cert_path": running.ca_cert_path.as_ref().map(|p| p.display().to_string()),
                 "scope_rule_count": scope_rules.len(),
                 "match_rule_count": match_rules.len(),
+                "rate_limits": rate_limits,
             })),
             None => Ok(json!({
                 "running": false,
                 "listen": Value::Null,
+                "proxy_url": Value::Null,
                 "ca_cert_path": Value::Null,
                 "scope_rule_count": scope_rules.len(),
                 "match_rule_count": match_rules.len(),
+                "rate_limits": rate_limits,
             })),
         }
+    }
+
+    fn op_proxy_set_rate_limit(&self, params: Value) -> Result<Value> {
+        #[derive(Debug, Deserialize)]
+        struct Params {
+            #[serde(default = "default_star")]
+            host: String,
+            #[serde(default)]
+            min_interval_ms: u64,
+            #[serde(default)]
+            max_concurrency: usize,
+        }
+        fn default_star() -> String {
+            "*".to_string()
+        }
+        let p: Params = parse_params(params)?;
+        self.host_limits
+            .set_policy(&p.host, p.min_interval_ms, p.max_concurrency);
+        Ok(json!({
+            "ok": true,
+            "host": p.host,
+            "min_interval_ms": p.min_interval_ms,
+            "max_concurrency": p.max_concurrency,
+            "rate_limits": self.host_limits.list_policies(),
+        }))
     }
 
     fn op_proxy_set_scope(&mut self, params: Value) -> Result<Value> {
@@ -487,6 +536,8 @@ impl DaemonState {
             decode_graphql: Option<bool>,
             #[serde(default = "default_max_body_bytes")]
             max_body_bytes: usize,
+            #[serde(flatten)]
+            output: OutputControl,
         }
         let p: Params = parse_params(params)?;
         let ex = self
@@ -499,14 +550,16 @@ impl DaemonState {
             Vec::new()
         };
 
-        Ok(build_inspect_json_opts(
+        let mut out = build_inspect_json_opts(
             &ex,
             &ws_messages,
             p.decode,
             p.decode_jwt.unwrap_or(p.decode),
             p.decode_graphql.unwrap_or(p.decode),
             p.max_body_bytes,
-        ))
+        );
+        apply_output_control(&mut out, &ex, &p.output, &self.bodies_dir);
+        Ok(out)
     }
 
     async fn op_replay(&self, params: Value) -> Result<Value> {
@@ -521,6 +574,10 @@ impl DaemonState {
             data: Option<Value>,
             payload: Option<Value>,
             json: Option<Value>,
+            form: Option<Value>,
+            multipart: Option<Vec<Value>>,
+            #[serde(default)]
+            gzip_body: bool,
             body_base64: Option<String>,
             raw: Option<Value>,
             raw_http1: Option<Value>,
@@ -529,6 +586,13 @@ impl DaemonState {
             host: Option<String>,
             port: Option<u16>,
             use_tls: Option<bool>,
+            sni: Option<String>,
+            connect_host: Option<String>,
+            #[serde(default)]
+            http2: bool,
+            timeout_ms: Option<u64>,
+            retries: Option<usize>,
+            retry_backoff_ms: Option<u64>,
             overrides: Option<ReplayOverrides>,
             profile: Option<String>,
             profiles: Option<Vec<String>>,
@@ -537,53 +601,92 @@ impl DaemonState {
             mutate_target: Option<String>,
             rate_limit_ms: Option<u64>,
             max_requests: Option<usize>,
+            steps: Option<Vec<Value>>,
+            flow: Option<String>,
+            vars: Option<BTreeMap<String, String>>,
+            extract: Option<BTreeMap<String, String>>,
+            stop_on_error: Option<bool>,
+            tags: Option<Vec<String>>,
             #[serde(default)]
             follow_redirects: bool,
+            #[serde(default = "default_true")]
+            persist_session: bool,
             #[serde(default)]
             save: bool,
             #[serde(default)]
             record: bool,
             #[serde(default)]
             accept_invalid_certs: bool,
+            #[serde(flatten)]
+            output: OutputControl,
         }
 
         let p: Params = parse_params(params)?;
         let should_save = p.save || p.record;
-        let client = ReplayClient::new(p.accept_invalid_certs);
+        let timeout_ms = p.timeout_ms.unwrap_or(30_000).clamp(500, 300_000);
+        let retries = p.retries.unwrap_or(0).min(5);
+        let retry_backoff_ms = p.retry_backoff_ms.unwrap_or(500).clamp(50, 30_000);
+
+        let client = ReplayClient::new(p.accept_invalid_certs)
+            .with_timeout(std::time::Duration::from_millis(timeout_ms))
+            .with_sni(p.sni.clone())
+            .with_connect_host(p.connect_host.clone())
+            .with_http2(p.http2);
+
+        // Named flow or multi-step chain mode (#7, #8, #9)
+        if p.flow.is_some() || p.steps.as_ref().map(|s| !s.is_empty()).unwrap_or(false) {
+            let steps_list = if let Some(ref flow_name) = p.flow {
+                let saved = self.store.get_flow(flow_name)?.ok_or_else(|| {
+                    LooperError::Store(format!("saved flow '{flow_name}' not found"))
+                })?;
+                serde_json::from_str::<Vec<Value>>(&saved.steps_json)?
+            } else {
+                p.steps.unwrap_or_default()
+            };
+            return self
+                .op_replay_chain(
+                    &client,
+                    steps_list,
+                    p.flow.as_deref(),
+                    p.profile.as_deref(),
+                    p.persist_session,
+                    p.follow_redirects,
+                    should_save,
+                    retries,
+                    retry_backoff_ms,
+                    p.vars.unwrap_or_default(),
+                    p.stop_on_error.unwrap_or(true),
+                    p.tags.unwrap_or_default(),
+                    &p.output,
+                )
+                .await;
+        }
+
+        let vars = p.vars.unwrap_or_default();
+        let url_str_rendered = p.url.as_deref().map(|u| render_template(u, &vars));
+        let path_rendered = p.path.as_deref().map(|s| render_template(s, &vars));
 
         let mut extra_headers = match p.headers {
-            Some(v) => parse_headers_value(v)?,
+            Some(v) => parse_headers_value(render_value_templates(&v, &vars))?,
             None => Vec::new(),
         };
-        let mut inferred_json_ct = false;
-        let body_override = if let Some(b64) = p.body_base64 {
-            Some(
-                base64::engine::general_purpose::STANDARD
-                    .decode(b64)
-                    .map_err(|e| LooperError::InvalidInput(format!("invalid body_base64: {e}")))?,
-            )
-        } else if let Some(json_val) = p.json {
-            inferred_json_ct = true;
-            Some(serde_json::to_vec(&json_val)?)
-        } else if let Some(body_val) = p.body.or(p.data).or(p.payload) {
-            match body_val {
-                Value::String(s) => Some(s.into_bytes()),
-                Value::Null => None,
-                other => {
-                    inferred_json_ct = true;
-                    Some(serde_json::to_vec(&other)?)
-                }
-            }
-        } else {
-            None
-        };
-        if inferred_json_ct
-            && !extra_headers
-                .iter()
-                .any(|h| h.name.eq_ignore_ascii_case("content-type"))
-        {
-            extra_headers.push(HeaderPair::new("Content-Type", "application/json"));
-        }
+
+        let body_override = encode_replay_body(
+            p.body_base64.as_deref(),
+            p.json.as_ref().map(|v| render_value_templates(v, &vars)),
+            p.form.as_ref().map(|v| render_value_templates(v, &vars)),
+            p.multipart.as_ref().map(|arr| {
+                arr.iter()
+                    .map(|v| render_value_templates(v, &vars))
+                    .collect()
+            }),
+            p.body
+                .or(p.data)
+                .or(p.payload)
+                .map(|v| render_value_templates(&v, &vars)),
+            p.gzip_body,
+            &mut extra_headers,
+        )?;
 
         // Mutation-matrix mode: sweep path IDs x profiles cleanly with scope & rate guardrails
         if let Some(mutate_ids) = p.mutate_ids.filter(|v| !v.is_empty()) {
@@ -591,8 +694,8 @@ impl DaemonState {
                 .op_replay_mutation_matrix(
                     &client,
                     p.id,
-                    p.url.as_deref(),
-                    p.path.as_deref(),
+                    url_str_rendered.as_deref(),
+                    path_rendered.as_deref(),
                     p.method,
                     extra_headers,
                     body_override,
@@ -612,42 +715,49 @@ impl DaemonState {
                 .await;
         }
 
-        let loaded_profile = match p.profile {
-            Some(ref profile_name) => {
-                let prof = self.store.get_session(profile_name)?.ok_or_else(|| {
-                    LooperError::Store(format!("session profile '{profile_name}' not found"))
-                })?;
-                Some(prof)
-            }
-            None => None,
+        let (mut loaded_profile, profile_auto_created) = match p.profile {
+            Some(ref profile_name) => match self.store.get_session(profile_name)? {
+                Some(prof) => (Some(prof), false),
+                None if p.persist_session => (
+                    Some(SessionProfile {
+                        name: profile_name.clone(),
+                        description: Some("Auto-created by ml_replay".to_string()),
+                        set_headers: BTreeMap::new(),
+                        remove_headers: Vec::new(),
+                        cookies: Vec::new(),
+                    }),
+                    true,
+                ),
+                None => {
+                    return Err(LooperError::Store(format!(
+                        "session profile '{profile_name}' not found"
+                    )))
+                }
+            },
+            None => (None, false),
         };
 
-        let raw_val = pick_raw_input([p.raw, p.raw_http1, p.raw_request, p.request]);
+        let raw_val = pick_raw_input([p.raw, p.raw_http1, p.raw_request, p.request])
+            .map(|v| render_value_templates(&v, &vars));
 
-        let mut replayed = if let Some(raw_val) = raw_val {
-            let req = build_raw_replay_request(
+        let req = if let Some(raw_val) = raw_val {
+            build_raw_replay_request(
                 &self.store,
                 raw_val,
                 p.id,
-                p.url.as_deref(),
+                url_str_rendered.as_deref(),
                 p.host.as_deref(),
                 p.port,
                 p.use_tls,
                 &extra_headers,
                 loaded_profile.as_ref(),
-            )?;
-            let first = client.execute(&req).await?;
-            if p.follow_redirects {
-                follow_redirects(&client, first, 10).await?
-            } else {
-                first
-            }
+            )?
         } else if let Some(id) = p.id {
             let mut ex = self
                 .store
                 .get_exchange(id)?
                 .ok_or_else(|| LooperError::Store(format!("exchange {id} not found")))?;
-            if let Some(ref url_str) = p.url {
+            if let Some(ref url_str) = url_str_rendered {
                 let parsed = parse_http_url(url_str)?;
                 ex.scheme = parsed.scheme;
                 ex.host = parsed.host;
@@ -662,21 +772,15 @@ impl DaemonState {
             }
             let mut overrides =
                 merge_replay_overrides(p.overrides, p.method, extra_headers, body_override);
-            if let Some(path_ov) = p.path {
+            if let Some(path_ov) = path_rendered {
                 let ov = overrides.get_or_insert_with(ReplayOverrides::default);
                 ov.path = Some(path_ov);
             }
-            let req = match overrides {
+            match overrides {
                 Some(ov) => ReplayRequest::from_exchange_with_overrides(ex, ov),
                 None => ReplayRequest::from_exchange(ex),
-            };
-            let first = client.execute(&req).await?;
-            if p.follow_redirects {
-                follow_redirects(&client, first, 10).await?
-            } else {
-                first
             }
-        } else if let Some(ref url_str) = p.url {
+        } else if let Some(ref url_str) = url_str_rendered {
             let parsed = parse_http_url(url_str)?;
             let mut ex = HttpExchange {
                 id: 0,
@@ -685,7 +789,7 @@ impl DaemonState {
                 host: p.host.unwrap_or(parsed.host),
                 port: p.port.unwrap_or(parsed.port),
                 method: p.method.unwrap_or_else(|| "GET".to_string()),
-                path: p.path.unwrap_or(parsed.path),
+                path: path_rendered.unwrap_or(parsed.path),
                 query: parsed.query,
                 http_version: "HTTP/1.1".to_string(),
                 req_headers: extra_headers,
@@ -705,21 +809,94 @@ impl DaemonState {
             if let Some(ref prof) = loaded_profile {
                 ex = apply_session_profile(&ex, prof);
             }
-            let req = match p.overrides {
+            match p.overrides {
                 Some(ov) => ReplayRequest::from_exchange_with_overrides(ex, ov),
                 None => ReplayRequest::from_exchange(ex),
-            };
-            let first = client.execute(&req).await?;
-            if p.follow_redirects {
-                follow_redirects(&client, first, 10).await?
-            } else {
-                first
             }
         } else {
             return Err(LooperError::InvalidInput(
-                "replay requires one of 'url', 'id', or 'raw'/'raw_http1'. Simplest call: {\"url\":\"https://api.example.com/v1/me\",\"method\":\"GET\",\"record\":true}".to_string(),
+                "replay requires one of 'url', 'id', 'raw'/'raw_http1', 'steps', or 'flow'. Simplest call: {\"url\":\"https://api.example.com/v1/me\",\"method\":\"GET\",\"record\":true}".to_string(),
             ));
         };
+
+        let target_host = match &req {
+            ReplayRequest::Structured { exchange, .. } => exchange.host.clone(),
+            ReplayRequest::RawHttp1 { host, .. } => host.clone(),
+        };
+        let _permit = self.host_limits.acquire(&target_host).await;
+        let first = execute_with_retry(&client, &req, retries, retry_backoff_ms).await?;
+        let (mut replayed, collected_set_cookies) = if p.follow_redirects {
+            follow_redirects(&client, first, 10, &self.host_limits).await?
+        } else {
+            let sc: Vec<(String, ParsedSetCookie)> = extract_set_cookies(&first.res_headers)
+                .into_iter()
+                .map(|c| (first.host.clone(), c))
+                .collect();
+            (first, sc)
+        };
+
+        if let Some(tags) = p.tags {
+            for t in tags {
+                let t = t.trim();
+                if !t.is_empty() && !replayed.tags.iter().any(|x| x == t) {
+                    replayed.tags.push(t.to_string());
+                }
+            }
+        }
+
+        let mut session_report: Option<Value> = None;
+        if let Some(ref mut prof) = loaded_profile {
+            if p.persist_session {
+                let update =
+                    apply_set_cookies_to_profile_with_origin(prof, &collected_set_cookies);
+                if !update.is_empty() {
+                    self.store.upsert_session(prof)?;
+                    let insp = inspect_profile_session(prof);
+                    session_report = Some(json!({
+                        "profile": prof.name,
+                        "persisted": true,
+                        "created": profile_auto_created,
+                        "cookies_set": update.cookies_set,
+                        "cookies_removed": update.cookies_removed,
+                        "cookie_count": insp["cookie_count"],
+                        "stale": insp["stale"],
+                        "expiring_soon": insp["expiring_soon"],
+                    }));
+                } else if profile_auto_created {
+                    session_report = Some(json!({
+                        "profile": prof.name,
+                        "persisted": false,
+                        "created": true,
+                        "cookies_set": [],
+                        "cookies_removed": [],
+                        "note": "Profile did not exist prior to replay and response set no cookies (not saved). Check profile name or seed it with ml_project(action='profile_set'|'profile_from_exchange'|'profile_import').",
+                    }));
+                } else {
+                    let insp = inspect_profile_session(prof);
+                    if insp["stale"].as_bool() == Some(true)
+                        || insp["expiring_soon"].as_bool() == Some(true)
+                    {
+                        session_report = Some(json!({
+                            "profile": prof.name,
+                            "persisted": false,
+                            "stale": insp["stale"],
+                            "expiring_soon": insp["expiring_soon"],
+                            "expired_cookies": insp["expired_cookies"],
+                            "expiring_soon_cookies": insp["expiring_soon_cookies"],
+                            "jwt_expiry": insp["jwt_expiry"],
+                        }));
+                    }
+                }
+            }
+        }
+
+        let mut extracted_vars = BTreeMap::new();
+        if let Some(ext_map) = p.extract {
+            for (k, spec) in ext_map {
+                let val = extract_var_from_exchange(&replayed, &spec)?;
+                extracted_vars.insert(k, val);
+            }
+        }
 
         if should_save {
             let saved_id = self.store.insert_exchange(&replayed)?;
@@ -732,9 +909,404 @@ impl DaemonState {
             p.profile.as_deref(),
         );
 
-        Ok(json!({
+        let mut ex_json = build_inspect_json(&replayed, &[], true, DEFAULT_MAX_BODY_BYTES);
+        apply_output_control(&mut ex_json, &replayed, &p.output, &self.bodies_dir);
+
+        let mut out = json!({
             "saved": should_save,
-            "exchange": build_inspect_json(&replayed, &[], true, DEFAULT_MAX_BODY_BYTES),
+            "exchange": ex_json,
+        });
+        if let Some(sr) = session_report {
+            out["session"] = sr;
+        }
+        if !extracted_vars.is_empty() {
+            out["extracted"] = json!(extracted_vars);
+        }
+        Ok(out)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn op_replay_chain(
+        &self,
+        base_client: &ReplayClient,
+        steps_raw: Vec<Value>,
+        flow_name: Option<&str>,
+        profile_name: Option<&str>,
+        persist_session: bool,
+        default_follow_redirects: bool,
+        default_record: bool,
+        default_retries: usize,
+        default_backoff_ms: u64,
+        mut vars: BTreeMap<String, String>,
+        stop_on_error: bool,
+        default_tags: Vec<String>,
+        default_output: &OutputControl,
+    ) -> Result<Value> {
+        #[derive(Debug, Default, Deserialize)]
+        struct StepSpec {
+            name: Option<String>,
+            id: Option<i64>,
+            url: Option<String>,
+            path: Option<String>,
+            method: Option<String>,
+            headers: Option<Value>,
+            body: Option<Value>,
+            data: Option<Value>,
+            payload: Option<Value>,
+            json: Option<Value>,
+            form: Option<Value>,
+            multipart: Option<Vec<Value>>,
+            #[serde(default)]
+            gzip_body: bool,
+            body_base64: Option<String>,
+            raw: Option<Value>,
+            host: Option<String>,
+            port: Option<u16>,
+            use_tls: Option<bool>,
+            sni: Option<String>,
+            connect_host: Option<String>,
+            http2: Option<bool>,
+            timeout_ms: Option<u64>,
+            follow_redirects: Option<bool>,
+            record: Option<bool>,
+            save: Option<bool>,
+            extract: Option<BTreeMap<String, String>>,
+            tags: Option<Vec<String>>,
+            #[serde(flatten)]
+            output: OutputControl,
+        }
+
+        if steps_raw.is_empty() {
+            return Err(LooperError::InvalidInput(
+                "steps/flow cannot be empty".to_string(),
+            ));
+        }
+        if steps_raw.len() > 30 {
+            return Err(LooperError::InvalidInput(
+                "chain exceeds hard cap of 30 steps".to_string(),
+            ));
+        }
+
+        let (mut jar_profile, profile_was_named, profile_auto_created) = match profile_name {
+            Some(pname) => match self.store.get_session(pname)? {
+                Some(prof) => (prof, true, false),
+                None => (
+                    SessionProfile {
+                        name: pname.to_string(),
+                        description: Some("Auto-created by ml_replay chain".to_string()),
+                        set_headers: BTreeMap::new(),
+                        remove_headers: Vec::new(),
+                        cookies: Vec::new(),
+                    },
+                    true,
+                    true,
+                ),
+            },
+            None => (
+                SessionProfile {
+                    name: "_ephemeral_chain".to_string(),
+                    description: None,
+                    set_headers: BTreeMap::new(),
+                    remove_headers: Vec::new(),
+                    cookies: Vec::new(),
+                },
+                false,
+                false,
+            ),
+        };
+
+        let mut step_reports = Vec::with_capacity(steps_raw.len());
+        let mut any_cookie_change = false;
+        let mut all_cookies_set = Vec::new();
+        let mut all_cookies_removed = Vec::new();
+
+        for (idx, raw_step) in steps_raw.into_iter().enumerate() {
+            let step: StepSpec = parse_params(raw_step)?;
+            let step_label = step
+                .name
+                .clone()
+                .unwrap_or_else(|| format!("step-{}", idx + 1));
+            let step_follow = step.follow_redirects.unwrap_or(default_follow_redirects);
+            let step_record = step.save.or(step.record).unwrap_or(default_record);
+
+            let mut step_client = base_client.clone();
+            if let Some(tms) = step.timeout_ms {
+                step_client =
+                    step_client.with_timeout(std::time::Duration::from_millis(tms.clamp(500, 300_000)));
+            }
+            if step.sni.is_some() {
+                step_client = step_client.with_sni(step.sni.clone());
+            }
+            if step.connect_host.is_some() {
+                step_client = step_client.with_connect_host(step.connect_host.clone());
+            }
+            if let Some(h2) = step.http2 {
+                step_client = step_client.with_http2(h2);
+            }
+
+            let url_r = step.url.as_deref().map(|u| render_template(u, &vars));
+            let path_r = step.path.as_deref().map(|s| render_template(s, &vars));
+            let mut extra_headers = match step.headers {
+                Some(v) => parse_headers_value(render_value_templates(&v, &vars))?,
+                None => Vec::new(),
+            };
+            let body_override = encode_replay_body(
+                step.body_base64.as_deref(),
+                step.json.as_ref().map(|v| render_value_templates(v, &vars)),
+                step.form.as_ref().map(|v| render_value_templates(v, &vars)),
+                step.multipart.as_ref().map(|arr| {
+                    arr.iter()
+                        .map(|v| render_value_templates(v, &vars))
+                        .collect()
+                }),
+                step.body
+                    .or(step.data)
+                    .or(step.payload)
+                    .map(|v| render_value_templates(&v, &vars)),
+                step.gzip_body,
+                &mut extra_headers,
+            )?;
+
+            let req_res: Result<ReplayRequest> = if let Some(raw_v) =
+                step.raw.map(|v| render_value_templates(&v, &vars))
+            {
+                build_raw_replay_request(
+                    &self.store,
+                    raw_v,
+                    step.id,
+                    url_r.as_deref(),
+                    step.host.as_deref(),
+                    step.port,
+                    step.use_tls,
+                    &extra_headers,
+                    Some(&jar_profile),
+                )
+            } else if let Some(ex_id) = step.id {
+                let mut ex = self
+                    .store
+                    .get_exchange(ex_id)?
+                    .ok_or_else(|| LooperError::Store(format!("exchange {ex_id} not found")))?;
+                if let Some(ref url_s) = url_r {
+                    let parsed = parse_http_url(url_s)?;
+                    ex.scheme = parsed.scheme;
+                    ex.host = parsed.host;
+                    ex.port = parsed.port;
+                    ex.path = parsed.path;
+                    ex.query = parsed.query;
+                    ex.req_headers
+                        .retain(|h| !h.name.eq_ignore_ascii_case("host"));
+                }
+                ex = apply_session_profile(&ex, &jar_profile);
+                let mut ov =
+                    merge_replay_overrides(None, step.method.clone(), extra_headers, body_override);
+                if let Some(po) = path_r {
+                    ov.get_or_insert_with(ReplayOverrides::default).path = Some(po);
+                }
+                Ok(match ov {
+                    Some(o) => ReplayRequest::from_exchange_with_overrides(ex, o),
+                    None => ReplayRequest::from_exchange(ex),
+                })
+            } else if let Some(ref url_s) = url_r {
+                let parsed = parse_http_url(url_s)?;
+                let mut ex = HttpExchange {
+                    id: 0,
+                    timestamp_ms: Utc::now().timestamp_millis(),
+                    scheme: parsed.scheme,
+                    host: step.host.clone().unwrap_or(parsed.host),
+                    port: step.port.unwrap_or(parsed.port),
+                    method: step.method.clone().unwrap_or_else(|| "GET".to_string()),
+                    path: path_r.unwrap_or(parsed.path),
+                    query: parsed.query,
+                    http_version: "HTTP/1.1".to_string(),
+                    req_headers: extra_headers,
+                    req_body: body_override.unwrap_or_default(),
+                    status: None,
+                    res_headers: Vec::new(),
+                    res_body: Vec::new(),
+                    duration_ms: 0,
+                    content_type: None,
+                    tags: Vec::new(),
+                    note: None,
+                    source: "replay".to_string(),
+                };
+                if let Some(tls) = step.use_tls {
+                    ex.scheme = if tls { "https" } else { "http" }.to_string();
+                }
+                ex = apply_session_profile(&ex, &jar_profile);
+                Ok(ReplayRequest::from_exchange(ex))
+            } else {
+                Err(LooperError::InvalidInput(format!(
+                    "step '{step_label}' requires 'url', 'id', or 'raw'"
+                )))
+            };
+
+            let req = match req_res {
+                Ok(r) => r,
+                Err(e) => {
+                    step_reports.push(json!({"step": step_label, "error": e.to_string()}));
+                    if stop_on_error {
+                        break;
+                    }
+                    continue;
+                }
+            };
+
+            let host_key = match &req {
+                ReplayRequest::Structured { exchange, .. } => exchange.host.clone(),
+                ReplayRequest::RawHttp1 { host, .. } => host.clone(),
+            };
+            let _permit = self.host_limits.acquire(&host_key).await;
+
+            let exec_res =
+                execute_with_retry(&step_client, &req, default_retries, default_backoff_ms).await;
+            let first = match exec_res {
+                Ok(ex) => ex,
+                Err(e) => {
+                    step_reports.push(json!({"step": step_label, "error": e.to_string()}));
+                    if stop_on_error {
+                        break;
+                    }
+                    continue;
+                }
+            };
+
+            let (mut ex, step_sc) = if step_follow {
+                follow_redirects(&step_client, first, 10, &self.host_limits).await?
+            } else {
+                let sc: Vec<(String, ParsedSetCookie)> = extract_set_cookies(&first.res_headers)
+                    .into_iter()
+                    .map(|c| (first.host.clone(), c))
+                    .collect();
+                (first, sc)
+            };
+
+            // Update shared jar IMMEDIATELY so step N+1 uses cookies from step N!
+            let upd = apply_set_cookies_to_profile_with_origin(&mut jar_profile, &step_sc);
+            if !upd.is_empty() {
+                any_cookie_change = true;
+                for c in &upd.cookies_set {
+                    if !all_cookies_set.contains(c) {
+                        all_cookies_set.push(c.clone());
+                    }
+                }
+                for c in &upd.cookies_removed {
+                    if !all_cookies_removed.contains(c) {
+                        all_cookies_removed.push(c.clone());
+                    }
+                }
+            }
+
+            // Variable extraction for step N+1
+            let mut step_extracted = BTreeMap::new();
+            let mut extract_err: Option<String> = None;
+            if let Some(ext_map) = step.extract {
+                for (k, spec) in ext_map {
+                    match extract_var_from_exchange(&ex, &spec) {
+                        Ok(val) => {
+                            vars.insert(k.clone(), val.clone());
+                            step_extracted.insert(k, val);
+                        }
+                        Err(e) => {
+                            extract_err = Some(format!("extract '{k}' failed: {e}"));
+                            break;
+                        }
+                    }
+                }
+            }
+
+            // Apply tags + optional record
+            let mut combined_tags = default_tags.clone();
+            if let Some(stags) = step.tags {
+                combined_tags.extend(stags);
+            }
+            for t in combined_tags {
+                let t = t.trim();
+                if !t.is_empty() && !ex.tags.iter().any(|x| x == t) {
+                    ex.tags.push(t.to_string());
+                }
+            }
+            if step_record {
+                let saved_id = self.store.insert_exchange(&ex)?;
+                ex.id = saved_id;
+            }
+            ingest_into_live_tree(
+                &self.store,
+                &self.live_tree,
+                &ex,
+                if profile_was_named {
+                    profile_name
+                } else {
+                    None
+                },
+            );
+
+            // Merge step-specific OutputControl with chain-level default
+            let eff_out = OutputControl {
+                select_json: step
+                    .output
+                    .select_json
+                    .clone()
+                    .or_else(|| default_output.select_json.clone()),
+                select_headers: step
+                    .output
+                    .select_headers
+                    .clone()
+                    .or_else(|| default_output.select_headers.clone()),
+                preview_mode: step
+                    .output
+                    .preview_mode
+                    .clone()
+                    .or_else(|| default_output.preview_mode.clone()),
+                preview_bytes: step.output.preview_bytes.or(default_output.preview_bytes),
+                body_to_file: step.output.body_to_file || default_output.body_to_file,
+                body_to_file_bytes: step
+                    .output
+                    .body_to_file_bytes
+                    .or(default_output.body_to_file_bytes),
+            };
+            let mut ex_json = build_inspect_json(&ex, &[], true, DEFAULT_MAX_BODY_BYTES);
+            apply_output_control(&mut ex_json, &ex, &eff_out, &self.bodies_dir);
+
+            let mut entry = json!({
+                "step": step_label,
+                "url": ex.full_url(),
+                "method": ex.method,
+                "status": ex.status,
+                "duration_ms": ex.duration_ms,
+                "saved_id": if step_record { Value::from(ex.id) } else { Value::Null },
+                "cookies_set": upd.cookies_set,
+                "cookies_removed": upd.cookies_removed,
+                "extracted": step_extracted,
+                "exchange": ex_json,
+            });
+            if let Some(ref e) = extract_err {
+                entry["error"] = Value::String(e.clone());
+            }
+            step_reports.push(entry);
+
+            if extract_err.is_some() && stop_on_error {
+                break;
+            }
+        }
+
+        if profile_was_named && persist_session && any_cookie_change {
+            self.store.upsert_session(&jar_profile)?;
+        }
+
+        Ok(json!({
+            "mode": "chain",
+            "flow": flow_name,
+            "profile": profile_name,
+            "steps_executed": step_reports.len(),
+            "vars": vars,
+            "session": {
+                "profile": if profile_was_named { Value::from(jar_profile.name.clone()) } else { Value::Null },
+                "persisted": profile_was_named && persist_session && any_cookie_change,
+                "created": profile_auto_created,
+                "cookies_set": all_cookies_set,
+                "cookies_removed": all_cookies_removed,
+            },
+            "steps": step_reports,
         }))
     }
 
@@ -863,11 +1435,12 @@ impl DaemonState {
                 if let Some(prof) = prof_opt {
                     ex_case = apply_session_profile(&ex_case, prof);
                 }
+                let _permit = self.host_limits.acquire(&ex_case.host).await;
                 let first = client
                     .execute(&ReplayRequest::from_exchange(ex_case))
                     .await?;
                 let mut resp = if follow_redir {
-                    follow_redirects(client, first, 10).await?
+                    follow_redirects(client, first, 10, &self.host_limits).await?.0
                 } else {
                     first
                 };
@@ -1304,47 +1877,266 @@ impl DaemonState {
                     cookies: BTreeMap<String, String>,
                     #[serde(default, alias = "strip_headers")]
                     remove_headers: Vec<String>,
+                    #[serde(default)]
+                    merge: bool,
                 }
-                let mut input: ProfileInput = if let Some(nested) = params.get("profile") {
+                let input: ProfileInput = if let Some(nested) = params.get("profile") {
                     parse_params(nested.clone())?
                 } else {
                     parse_params(params)?
                 };
-                if !input.cookies.is_empty() {
-                    let cookie_str = input
-                        .cookies
-                        .iter()
-                        .map(|(k, v)| format!("{k}={v}"))
-                        .collect::<Vec<_>>()
-                        .join("; ");
-                    if let Some((existing_key, existing_val)) = input
-                        .set_headers
-                        .iter()
-                        .find(|(k, _)| k.eq_ignore_ascii_case("cookie"))
-                        .map(|(k, v)| (k.clone(), v.clone()))
-                    {
-                        let merged = if existing_val.trim().is_empty() {
-                            cookie_str
-                        } else {
-                            format!("{existing_val}; {cookie_str}")
-                        };
-                        input.set_headers.insert(existing_key, merged);
-                    } else {
-                        input.set_headers.insert("Cookie".to_string(), cookie_str);
-                    }
+                let existing = if input.merge {
+                    self.store.get_session(&input.name)?
+                } else {
+                    None
+                };
+                let profile = build_merged_profile(
+                    existing,
+                    input.name,
+                    input.description,
+                    input.set_headers,
+                    input.cookies,
+                    input.remove_headers,
+                    Vec::new(),
+                );
+                self.store.upsert_session(&profile)?;
+                Ok(json!({ "ok": true, "name": profile.name, "merged": input.merge }))
+            }
+            "profile_from_exchange" => {
+                #[derive(Deserialize)]
+                struct P {
+                    id: i64,
+                    name: String,
+                    #[serde(default)]
+                    merge: bool,
                 }
-                let profile = SessionProfile {
-                    name: input.name,
-                    description: input.description,
-                    set_headers: input.set_headers,
-                    remove_headers: input.remove_headers,
+                let p: P = parse_params(params)?;
+                let ex = self
+                    .store
+                    .get_exchange(p.id)?
+                    .ok_or_else(|| LooperError::Store(format!("exchange {} not found", p.id)))?;
+                let extracted = extract_auth_profile_from_exchange(&ex, p.name.clone());
+                let profile = if p.merge {
+                    let existing = self.store.get_session(&p.name)?;
+                    build_merged_profile(
+                        existing,
+                        extracted.name,
+                        extracted.description,
+                        extracted.set_headers,
+                        BTreeMap::new(),
+                        extracted.remove_headers,
+                        extracted.cookies,
+                    )
+                } else {
+                    extracted
                 };
                 self.store.upsert_session(&profile)?;
-                Ok(json!({ "ok": true, "name": profile.name }))
+                let mut cookie_names: Vec<String> =
+                    profile.cookies.iter().map(|c| c.name.clone()).collect();
+                if let Some((_, raw_c)) = profile
+                    .set_headers
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case("cookie"))
+                {
+                    for k in parse_cookie_header(raw_c).into_keys() {
+                        if !cookie_names.contains(&k) {
+                            cookie_names.push(k);
+                        }
+                    }
+                }
+                let header_names: Vec<String> = profile.set_headers.keys().cloned().collect();
+                Ok(json!({
+                    "ok": true,
+                    "name": profile.name,
+                    "exchange_id": p.id,
+                    "merged": p.merge,
+                    "headers": header_names,
+                    "cookie_names": cookie_names,
+                }))
+            }
+            "cookies_list" | "profile_inspect" => {
+                #[derive(Deserialize)]
+                struct P {
+                    name: String,
+                }
+                let p: P = parse_params(params)?;
+                let prof = self.store.get_session(&p.name)?.ok_or_else(|| {
+                    LooperError::Store(format!("session profile '{}' not found", p.name))
+                })?;
+                Ok(inspect_profile_session(&prof))
+            }
+            "profile_import" => {
+                #[derive(Deserialize)]
+                struct P {
+                    name: String,
+                    path: Option<String>,
+                    value: Option<Value>,
+                    cookies: Option<Value>,
+                    json: Option<Value>,
+                    #[serde(default)]
+                    merge: bool,
+                }
+                let p: P = parse_params(params)?;
+                let raw_val = if let Some(ref fpath) = p.path {
+                    Value::String(std::fs::read_to_string(fpath)?)
+                } else if let Some(v) = p.json.or(p.cookies).or(p.value) {
+                    v
+                } else {
+                    return Err(LooperError::InvalidInput(
+                        "profile_import requires 'path', 'cookies', 'json', or 'value'".to_string(),
+                    ));
+                };
+                let imported = import_profile_payload(p.name.clone(), &raw_val)
+                    .map_err(LooperError::InvalidInput)?;
+                let profile = if p.merge {
+                    let existing = self.store.get_session(&p.name)?;
+                    build_merged_profile(
+                        existing,
+                        imported.name,
+                        imported.description,
+                        imported.set_headers,
+                        BTreeMap::new(),
+                        imported.remove_headers,
+                        imported.cookies,
+                    )
+                } else {
+                    imported
+                };
+                self.store.upsert_session(&profile)?;
+                let mut out = inspect_profile_session(&profile);
+                if let Some(map) = out.as_object_mut() {
+                    map.insert("ok".to_string(), Value::Bool(true));
+                    map.insert("merged".to_string(), Value::Bool(p.merge));
+                }
+                Ok(out)
+            }
+            "profile_export" => {
+                #[derive(Deserialize)]
+                struct P {
+                    name: String,
+                    path: Option<String>,
+                }
+                let p: P = parse_params(params)?;
+                let prof = self.store.get_session(&p.name)?.ok_or_else(|| {
+                    LooperError::Store(format!("session profile '{}' not found", p.name))
+                })?;
+                let payload = json!({
+                    "name": prof.name,
+                    "description": prof.description,
+                    "set_headers": prof.set_headers,
+                    "remove_headers": prof.remove_headers,
+                    "cookies": prof.cookies,
+                    "inspection": inspect_profile_session(&prof),
+                });
+                if let Some(ref fpath) = p.path {
+                    let pretty = serde_json::to_string_pretty(&payload)?;
+                    std::fs::write(fpath, &pretty)?;
+                    Ok(json!({
+                        "ok": true,
+                        "exported": true,
+                        "name": prof.name,
+                        "path": fpath,
+                        "bytes": pretty.len(),
+                    }))
+                } else {
+                    Ok(payload)
+                }
+            }
+            "flow_save" => {
+                #[derive(Deserialize)]
+                struct P {
+                    name: String,
+                    description: Option<String>,
+                    steps: Option<Vec<Value>>,
+                    exchange_ids: Option<Vec<i64>>,
+                }
+                let p: P = parse_params(params)?;
+                let steps: Vec<Value> = if let Some(s) = p.steps {
+                    s
+                } else if let Some(ids) = p.exchange_ids {
+                    let mut built = Vec::new();
+                    for (i, eid) in ids.into_iter().enumerate() {
+                        let ex = self.store.get_exchange(eid)?.ok_or_else(|| {
+                            LooperError::Store(format!("exchange {eid} not found"))
+                        })?;
+                        built.push(json!({
+                            "name": format!("ex-{eid}-{}", i + 1),
+                            "id": eid,
+                            "method": ex.method,
+                            "url": ex.full_url(),
+                        }));
+                    }
+                    built
+                } else {
+                    return Err(LooperError::InvalidInput(
+                        "flow_save requires 'steps' or 'exchange_ids'".to_string(),
+                    ));
+                };
+                if steps.is_empty() {
+                    return Err(LooperError::InvalidInput(
+                        "flow_save steps cannot be empty".to_string(),
+                    ));
+                }
+                let step_count = steps.len();
+                let flow = SavedFlow {
+                    name: p.name.clone(),
+                    description: p.description,
+                    steps_json: serde_json::to_string(&steps)?,
+                    created_at_ms: Utc::now().timestamp_millis(),
+                };
+                self.store.upsert_flow(&flow)?;
+                Ok(json!({
+                    "ok": true,
+                    "name": flow.name,
+                    "step_count": step_count,
+                }))
+            }
+            "flow_list" => {
+                let flows = self.store.list_flows()?;
+                let summaries: Vec<Value> = flows
+                    .into_iter()
+                    .map(|f| {
+                        let count = serde_json::from_str::<Vec<Value>>(&f.steps_json)
+                            .map(|v| v.len())
+                            .unwrap_or(0);
+                        json!({
+                            "name": f.name,
+                            "description": f.description,
+                            "step_count": count,
+                            "created_at_ms": f.created_at_ms,
+                        })
+                    })
+                    .collect();
+                Ok(json!({ "flows": summaries }))
+            }
+            "flow_delete" => {
+                #[derive(Deserialize)]
+                struct P {
+                    name: String,
+                }
+                let p: P = parse_params(params)?;
+                let deleted = self.store.delete_flow(&p.name)?;
+                Ok(json!({ "deleted": deleted, "name": p.name }))
             }
             "list_sessions" | "profile_list" => {
                 let sessions = self.store.list_sessions()?;
-                Ok(json!({ "sessions": sessions }))
+                let enriched: Vec<Value> = sessions
+                    .iter()
+                    .map(|s| {
+                        let insp = inspect_profile_session(s);
+                        json!({
+                            "name": s.name,
+                            "description": s.description,
+                            "set_headers": s.set_headers,
+                            "remove_headers": s.remove_headers,
+                            "cookies": s.cookies,
+                            "cookie_count": insp["cookie_count"],
+                            "stale": insp["stale"],
+                            "expiring_soon": insp["expiring_soon"],
+                        })
+                    })
+                    .collect();
+                Ok(json!({ "sessions": enriched }))
             }
             "delete_session" | "profile_delete" => {
                 #[derive(Deserialize)]
@@ -1480,14 +2272,22 @@ impl DaemonState {
                 #[derive(Deserialize)]
                 struct P {
                     id: i64,
+                    profile: Option<String>,
                 }
                 let p: P = parse_params(params)?;
-                let ex = self
+                let mut ex = self
                     .store
                     .get_exchange(p.id)?
                     .ok_or_else(|| LooperError::Store(format!("exchange {} not found", p.id)))?;
+                if let Some(ref pname) = p.profile {
+                    let prof = self.store.get_session(pname)?.ok_or_else(|| {
+                        LooperError::Store(format!("session profile '{pname}' not found"))
+                    })?;
+                    ex = apply_session_profile(&ex, &prof);
+                }
                 Ok(json!({
                     "id": p.id,
+                    "profile": p.profile,
                     "curl": export_curl(&ex),
                 }))
             }
@@ -2416,21 +3216,322 @@ fn merge_replay_overrides(
     Some(ov)
 }
 
+fn encode_replay_body(
+    body_base64: Option<&str>,
+    json_val: Option<Value>,
+    form_val: Option<Value>,
+    multipart_val: Option<Vec<Value>>,
+    raw_body_val: Option<Value>,
+    gzip_body: bool,
+    extra_headers: &mut Vec<HeaderPair>,
+) -> Result<Option<Vec<u8>>> {
+    let mut inferred_ct: Option<String> = None;
+    let body_opt = if let Some(b64) = body_base64 {
+        Some(
+            base64::engine::general_purpose::STANDARD
+                .decode(b64)
+                .map_err(|e| LooperError::InvalidInput(format!("invalid body_base64: {e}")))?,
+        )
+    } else if let Some(parts_raw) = multipart_val {
+        let mut parts = Vec::with_capacity(parts_raw.len());
+        for item in parts_raw {
+            let obj = item.as_object().ok_or_else(|| {
+                LooperError::InvalidInput("multipart entries must be JSON objects".to_string())
+            })?;
+            let name = obj
+                .get("name")
+                .and_then(Value::as_str)
+                .ok_or_else(|| LooperError::InvalidInput("multipart part requires 'name'".to_string()))?
+                .to_string();
+            let filename = obj
+                .get("filename")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let content_type = obj
+                .get("content_type")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let data = if let Some(b64) = obj
+                .get("value_base64")
+                .or_else(|| obj.get("data_base64"))
+                .and_then(Value::as_str)
+            {
+                base64::engine::general_purpose::STANDARD
+                    .decode(b64)
+                    .map_err(|e| {
+                        LooperError::InvalidInput(format!("invalid multipart value_base64: {e}"))
+                    })?
+            } else if let Some(s) = obj.get("value").and_then(Value::as_str) {
+                s.as_bytes().to_vec()
+            } else if let Some(v) = obj.get("value") {
+                v.to_string().into_bytes()
+            } else {
+                Vec::new()
+            };
+            parts.push(MultipartPart {
+                name,
+                filename,
+                content_type,
+                data,
+            });
+        }
+        let (ct, body) = encode_multipart_form(&parts, None);
+        inferred_ct = Some(ct);
+        Some(body)
+    } else if let Some(fv) = form_val {
+        let mut pairs = Vec::new();
+        if let Some(map) = fv.as_object() {
+            for (k, v) in map {
+                let sv = match v {
+                    Value::String(s) => s.clone(),
+                    other => other.to_string(),
+                };
+                pairs.push((k.clone(), sv));
+            }
+        } else if let Some(arr) = fv.as_array() {
+            for item in arr {
+                if let Some(pair) = item.as_array() {
+                    if pair.len() >= 2 {
+                        let k = pair[0].as_str().unwrap_or_default().to_string();
+                        let v = match &pair[1] {
+                            Value::String(s) => s.clone(),
+                            other => other.to_string(),
+                        };
+                        pairs.push((k, v));
+                    }
+                }
+            }
+        } else {
+            return Err(LooperError::InvalidInput(
+                "form must be an object {k: v} or array of [k, v] pairs".to_string(),
+            ));
+        }
+        inferred_ct = Some("application/x-www-form-urlencoded".to_string());
+        Some(encode_form_urlencoded(&pairs))
+    } else if let Some(jv) = json_val {
+        inferred_ct = Some("application/json".to_string());
+        Some(serde_json::to_vec(&jv)?)
+    } else if let Some(bv) = raw_body_val {
+        match bv {
+            Value::String(s) => Some(s.into_bytes()),
+            Value::Null => None,
+            other => {
+                inferred_ct = Some("application/json".to_string());
+                Some(serde_json::to_vec(&other)?)
+            }
+        }
+    } else {
+        None
+    };
+
+    if let Some(ct) = inferred_ct {
+        if !extra_headers
+            .iter()
+            .any(|h| h.name.eq_ignore_ascii_case("content-type"))
+        {
+            extra_headers.push(HeaderPair::new("Content-Type", ct));
+        }
+    }
+
+    if gzip_body {
+        if let Some(raw) = body_opt {
+            let compressed = gzip_bytes(&raw)?;
+            if !extra_headers
+                .iter()
+                .any(|h| h.name.eq_ignore_ascii_case("content-encoding"))
+            {
+                extra_headers.push(HeaderPair::new("Content-Encoding", "gzip"));
+            }
+            return Ok(Some(compressed));
+        }
+    }
+
+    Ok(body_opt)
+}
+
+async fn execute_with_retry(
+    client: &ReplayClient,
+    req: &ReplayRequest,
+    retries: usize,
+    backoff_ms: u64,
+) -> Result<HttpExchange> {
+    let mut attempt = 0usize;
+    loop {
+        match client.execute(req).await {
+            Ok(ex) => {
+                let retryable_status = matches!(ex.status, Some(429 | 502 | 503 | 504));
+                if retryable_status && attempt < retries {
+                    let delay = backoff_ms.saturating_mul(1u64 << attempt.min(6));
+                    tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+                    attempt += 1;
+                    continue;
+                }
+                return Ok(ex);
+            }
+            Err(e) => {
+                if attempt < retries {
+                    let delay = backoff_ms.saturating_mul(1u64 << attempt.min(6));
+                    tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+                    attempt += 1;
+                    continue;
+                }
+                return Err(e);
+            }
+        }
+    }
+}
+
+fn build_merged_profile(
+    existing: Option<SessionProfile>,
+    name: String,
+    description: Option<String>,
+    incoming_headers: BTreeMap<String, String>,
+    incoming_cookies: BTreeMap<String, String>,
+    incoming_remove: Vec<String>,
+    incoming_cookie_entries: Vec<CookieEntry>,
+) -> SessionProfile {
+    let mut set_headers = existing
+        .as_ref()
+        .map(|p| p.set_headers.clone())
+        .unwrap_or_default();
+    let mut remove_headers = existing
+        .as_ref()
+        .map(|p| p.remove_headers.clone())
+        .unwrap_or_default();
+    let mut cookies = existing
+        .as_ref()
+        .map(|p| p.cookies.clone())
+        .unwrap_or_default();
+    let desc = description.or_else(|| existing.and_then(|p| p.description));
+
+    // Seed cookie jar from any existing Cookie header
+    let mut cookie_jar = set_headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("cookie"))
+        .map(|(_, v)| parse_cookie_header(v))
+        .unwrap_or_default();
+
+    // Apply incoming headers case-insensitively (merging Cookie into jar)
+    for (k, v) in incoming_headers {
+        if k.eq_ignore_ascii_case("cookie") {
+            for (ck, cv) in parse_cookie_header(&v) {
+                cookie_jar.insert(ck, cv);
+            }
+            remove_headers.retain(|r| !r.eq_ignore_ascii_case("cookie"));
+            continue;
+        }
+        let stale: Vec<String> = set_headers
+            .keys()
+            .filter(|ek| ek.eq_ignore_ascii_case(&k))
+            .cloned()
+            .collect();
+        for sk in stale {
+            set_headers.remove(&sk);
+        }
+        remove_headers.retain(|r| !r.eq_ignore_ascii_case(&k));
+        set_headers.insert(k, v);
+    }
+
+    // Merge incoming explicit cookies map into both structured jar & cookie_jar
+    if !incoming_cookies.is_empty() {
+        for (ck, cv) in incoming_cookies {
+            cookie_jar.insert(ck.clone(), cv.clone());
+            cookies.retain(|c| c.name != ck);
+            cookies.push(CookieEntry {
+                name: ck,
+                value: cv,
+                domain: None,
+                path: Some("/".to_string()),
+                expires_ms: None,
+                http_only: false,
+                secure: false,
+                same_site: None,
+                origin_host: None,
+            });
+        }
+        remove_headers.retain(|r| !r.eq_ignore_ascii_case("cookie"));
+    }
+
+    // Merge structured cookie entries (from import / exchange extraction)
+    for ce in incoming_cookie_entries {
+        cookies.retain(|c| {
+            !(c.name == ce.name
+                && c.domain.as_deref().map(str::to_ascii_lowercase)
+                    == ce.domain.as_deref().map(str::to_ascii_lowercase)
+                && c.path.as_deref().unwrap_or("/") == ce.path.as_deref().unwrap_or("/"))
+        });
+        cookies.push(ce);
+        remove_headers.retain(|r| !r.eq_ignore_ascii_case("cookie"));
+    }
+
+    // Write back deduplicated Cookie header if legacy Cookie header was in use
+    let stale_cookie_keys: Vec<String> = set_headers
+        .keys()
+        .filter(|ek| ek.eq_ignore_ascii_case("cookie"))
+        .cloned()
+        .collect();
+    for sk in stale_cookie_keys {
+        set_headers.remove(&sk);
+    }
+    if !cookie_jar.is_empty() {
+        set_headers.insert("Cookie".to_string(), format_cookie_header(&cookie_jar));
+    }
+
+    // Apply incoming remove_headers (and remove them from set_headers/cookies)
+    for rem in incoming_remove {
+        let stale: Vec<String> = set_headers
+            .keys()
+            .filter(|ek| ek.eq_ignore_ascii_case(&rem))
+            .cloned()
+            .collect();
+        for sk in stale {
+            set_headers.remove(&sk);
+        }
+        if rem.eq_ignore_ascii_case("cookie") {
+            cookies.clear();
+        }
+        if !remove_headers
+            .iter()
+            .any(|existing_r| existing_r.eq_ignore_ascii_case(&rem))
+        {
+            remove_headers.push(rem);
+        }
+    }
+
+    SessionProfile {
+        name,
+        description: desc,
+        set_headers,
+        remove_headers,
+        cookies,
+    }
+}
+
 async fn follow_redirects(
     client: &ReplayClient,
     first: HttpExchange,
     max_hops: usize,
-) -> Result<HttpExchange> {
+    host_limits: &HostRateLimiter,
+) -> Result<(HttpExchange, Vec<(String, ParsedSetCookie)>)> {
     let mut current = first;
+    let mut hop_cookies: Vec<(String, ParsedSetCookie)> = Vec::new();
+    let mut all_set_cookies: Vec<(String, ParsedSetCookie)> = Vec::new();
+
     for _ in 0..max_hops {
+        let hop_sc = extract_set_cookies(&current.res_headers);
+        for sc in &hop_sc {
+            hop_cookies.push((current.host.clone(), sc.clone()));
+            all_set_cookies.push((current.host.clone(), sc.clone()));
+        }
+
         let Some(status) = current.status else {
-            break;
+            return Ok((current, all_set_cookies));
         };
         if !matches!(status, 301 | 302 | 303 | 307 | 308) {
-            break;
+            return Ok((current, all_set_cookies));
         }
         let Some(location) = current.res_header("location").map(str::to_string) else {
-            break;
+            return Ok((current, all_set_cookies));
         };
         let base_url = Url::parse(&current.full_url())
             .map_err(|e| LooperError::Replay(format!("invalid redirect base url: {e}")))?;
@@ -2441,6 +3542,7 @@ async fn follow_redirects(
         let same_origin = parsed.scheme.eq_ignore_ascii_case(&current.scheme)
             && parsed.host.eq_ignore_ascii_case(&current.host)
             && parsed.port == current.port;
+        let target_is_https = parsed.scheme.eq_ignore_ascii_case("https");
 
         let switch_to_get = status == 303
             || (matches!(status, 301 | 302) && current.method.eq_ignore_ascii_case("POST"));
@@ -2453,6 +3555,17 @@ async fn follow_redirects(
                     && !h.name.eq_ignore_ascii_case("cookie")
             });
         }
+        // Carry Set-Cookie updates from previous hop(s) onto the next hop (domain/path/secure checked)
+        if !hop_cookies.is_empty() {
+            apply_set_cookies_to_headers(
+                &mut next_headers,
+                &hop_cookies,
+                &parsed.host,
+                &parsed.path,
+                target_is_https,
+            );
+        }
+
         let (next_method, next_body) = if switch_to_get {
             next_headers.retain(|h| {
                 !h.name.eq_ignore_ascii_case("content-length")
@@ -2463,6 +3576,7 @@ async fn follow_redirects(
             (current.method.clone(), current.req_body.clone())
         };
 
+        let next_host = parsed.host.clone();
         let next_ex = HttpExchange {
             id: 0,
             timestamp_ms: Utc::now().timestamp_millis(),
@@ -2484,11 +3598,15 @@ async fn follow_redirects(
             note: None,
             source: "replay".to_string(),
         };
+        let _permit = host_limits.acquire(&next_host).await;
         current = client
             .execute(&ReplayRequest::from_exchange(next_ex))
             .await?;
     }
-    Ok(current)
+    for sc in extract_set_cookies(&current.res_headers) {
+        all_set_cookies.push((current.host.clone(), sc));
+    }
+    Ok((current, all_set_cookies))
 }
 
 fn filter_ignored_headers(diff: &mut ExchangeDiff, ignore_headers: &[String]) {
@@ -2503,6 +3621,9 @@ fn filter_ignored_headers(diff: &mut ExchangeDiff, ignore_headers: &[String]) {
     diff.headers.added.retain(|h| !is_ignored(&h.name));
     diff.headers.removed.retain(|h| !is_ignored(&h.name));
     diff.headers.changed.retain(|h| !is_ignored(&h.name));
+    diff.req_headers.added.retain(|h| !is_ignored(&h.name));
+    diff.req_headers.removed.retain(|h| !is_ignored(&h.name));
+    diff.req_headers.changed.retain(|h| !is_ignored(&h.name));
 }
 
 fn parse_params<T: serde::de::DeserializeOwned>(params: Value) -> Result<T> {

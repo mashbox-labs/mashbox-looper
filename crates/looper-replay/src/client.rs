@@ -1,14 +1,20 @@
+use crate::session::{
+    cookie_matches_host, cookie_matches_path, format_cookie_header, parse_cookie_header,
+};
 use bytes::Bytes;
 use chrono::Utc;
+use flate2::write::GzEncoder;
+use flate2::Compression;
 use http::{HeaderName, HeaderValue, Method, Request, Uri};
 use http_body_util::{BodyExt, Full};
-use hyper_util::rt::TokioIo;
+use hyper_util::rt::{TokioExecutor, TokioIo};
 use looper_core::{HeaderPair, HttpExchange, LooperError, Result, SessionProfile};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::io::Write;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -76,7 +82,8 @@ impl ReplayRequest {
 }
 
 /// Applies a `SessionProfile` to an `HttpExchange`, returning a cloned exchange
-/// with `remove_headers` stripped (case-insensitive) and `set_headers` set/replaced.
+/// with `remove_headers` stripped (case-insensitive), `set_headers` set/replaced,
+/// and matching non-expired persistent jar cookies merged byte-exact into `Cookie`.
 pub fn apply_session_profile(exchange: &HttpExchange, profile: &SessionProfile) -> HttpExchange {
     let mut out = exchange.clone();
 
@@ -93,6 +100,47 @@ pub fn apply_session_profile(exchange: &HttpExchange, profile: &SessionProfile) 
         out.req_headers
             .retain(|h| !h.name.eq_ignore_ascii_case(name));
         out.req_headers.push(HeaderPair::new(name, value));
+    }
+
+    if !profile.cookies.is_empty() {
+        let now_ms = Utc::now().timestamp_millis();
+        let is_https = out.scheme.eq_ignore_ascii_case("https");
+        let mut jar = BTreeMap::new();
+        for h in out
+            .req_headers
+            .iter()
+            .filter(|h| h.name.eq_ignore_ascii_case("cookie"))
+        {
+            for (k, v) in parse_cookie_header(&h.value) {
+                jar.insert(k, v);
+            }
+        }
+        let mut applied_any = false;
+        for c in &profile.cookies {
+            if let Some(exp) = c.expires_ms {
+                if exp <= now_ms {
+                    continue;
+                }
+            }
+            if c.secure && !is_https {
+                continue;
+            }
+            let origin = c.origin_host.as_deref().unwrap_or("");
+            if !cookie_matches_host(c.domain.as_deref(), origin, &out.host) {
+                continue;
+            }
+            if !cookie_matches_path(c.path.as_deref(), &out.path) {
+                continue;
+            }
+            jar.insert(c.name.clone(), c.value.clone());
+            applied_any = true;
+        }
+        if applied_any && !jar.is_empty() {
+            out.req_headers
+                .retain(|h| !h.name.eq_ignore_ascii_case("cookie"));
+            out.req_headers
+                .push(HeaderPair::new("Cookie", format_cookie_header(&jar)));
+        }
     }
 
     out
@@ -136,6 +184,12 @@ pub fn apply_overrides(exchange: &HttpExchange, overrides: &ReplayOverrides) -> 
 pub struct ReplayClient {
     pub accept_invalid_certs: bool,
     pub timeout: Duration,
+    /// Optional TLS SNI override (decoupled from TCP connect host and HTTP `Host` header).
+    pub sni: Option<String>,
+    /// Optional TCP connect host override (e.g. direct IP while keeping `Host` header & SNI).
+    pub connect_host: Option<String>,
+    /// When true over TLS, advertise ALPN `h2` and speak HTTP/2 when negotiated.
+    pub http2: bool,
 }
 
 impl Default for ReplayClient {
@@ -143,6 +197,9 @@ impl Default for ReplayClient {
         Self {
             accept_invalid_certs: false,
             timeout: Duration::from_secs(30),
+            sni: None,
+            connect_host: None,
+            http2: false,
         }
     }
 }
@@ -151,12 +208,27 @@ impl ReplayClient {
     pub fn new(accept_invalid_certs: bool) -> Self {
         Self {
             accept_invalid_certs,
-            timeout: Duration::from_secs(30),
+            ..Self::default()
         }
     }
 
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
+        self
+    }
+
+    pub fn with_sni(mut self, sni: Option<String>) -> Self {
+        self.sni = sni;
+        self
+    }
+
+    pub fn with_connect_host(mut self, connect_host: Option<String>) -> Self {
+        self.connect_host = connect_host;
+        self
+    }
+
+    pub fn with_http2(mut self, http2: bool) -> Self {
+        self.http2 = http2;
         self
     }
 
@@ -179,90 +251,88 @@ impl ReplayClient {
         }
     }
 
-    /// Replays a structured `HttpExchange` via `hyper` HTTP/1.1 over TCP or `tokio-rustls`.
+    /// Replays a structured `HttpExchange` via `hyper` HTTP/1.1 (or HTTP/2 when `http2=true` over TLS).
     pub async fn replay_exchange(&self, exchange: &HttpExchange) -> Result<HttpExchange> {
         let use_tls = exchange.scheme.eq_ignore_ascii_case("https");
         let host = exchange.host.clone();
         let port = exchange.port;
+        let tcp_target = self.connect_host.as_deref().unwrap_or(host.as_str()).to_string();
+        let sni_target = self.sni.as_deref().unwrap_or(host.as_str()).to_string();
 
-        let uri_str = match &exchange.query {
+        let path_and_query = match &exchange.query {
             Some(q) if !q.is_empty() => format!("{}?{}", exchange.path, q),
             _ => exchange.path.clone(),
         };
-        let uri: Uri = uri_str
-            .parse()
-            .map_err(|e| LooperError::Replay(format!("invalid URI '{uri_str}': {e}")))?;
         let method: Method = exchange.method.parse().map_err(|e| {
             LooperError::Replay(format!("invalid method '{}': {e}", exchange.method))
         })?;
 
-        let mut req_builder = Request::builder().method(method).uri(uri);
-
-        let mut has_host = false;
-        let mut has_content_length = false;
-        for h in &exchange.req_headers {
-            if h.name.eq_ignore_ascii_case("host") {
-                has_host = true;
-            }
-            if h.name.eq_ignore_ascii_case("content-length") {
-                has_content_length = true;
-                continue;
-            }
-            let name = HeaderName::from_bytes(h.name.as_bytes()).map_err(|e| {
-                LooperError::Replay(format!("invalid header name '{}': {e}", h.name))
-            })?;
-            let val = HeaderValue::from_str(&h.value).map_err(|e| {
-                LooperError::Replay(format!("invalid header value for '{}': {e}", h.name))
-            })?;
-            req_builder = req_builder.header(name, val);
-        }
-
-        if !has_host {
-            let default_port = (!use_tls && port == 80) || (use_tls && port == 443);
-            let host_val = if default_port {
-                host.clone()
-            } else {
-                format!("{host}:{port}")
-            };
-            req_builder = req_builder.header(http::header::HOST, host_val);
-        }
-
-        if has_content_length || !exchange.req_body.is_empty() {
-            req_builder = req_builder.header(
-                http::header::CONTENT_LENGTH,
-                exchange.req_body.len().to_string(),
-            );
-        }
-
-        let body = Full::new(Bytes::from(exchange.req_body.clone()));
-        let req = req_builder
-            .body(body)
-            .map_err(|e| LooperError::Replay(format!("failed to build request: {e}")))?;
-
         let started = Instant::now();
         let timestamp_ms = Utc::now().timestamp_millis();
 
-        let (status, res_headers, res_body) = tokio::time::timeout(self.timeout, async {
-            let tcp = TcpStream::connect((host.as_str(), port))
-                .await
-                .map_err(|e| LooperError::Replay(format!("connect {host}:{port} failed: {e}")))?;
-
-            if use_tls {
-                let connector = self.tls_connector()?;
-                let server_name = ServerName::try_from(host.clone()).map_err(|e| {
-                    LooperError::Replay(format!("invalid TLS server name '{host}': {e}"))
-                })?;
-                let tls_stream = connector
-                    .connect(server_name, tcp)
+        let (http_version, status, res_headers, res_body) =
+            tokio::time::timeout(self.timeout, async {
+                let tcp = TcpStream::connect((tcp_target.as_str(), port))
                     .await
-                    .map_err(|e| LooperError::Replay(format!("TLS handshake failed: {e}")))?;
-                send_hyper_http1(tls_stream, req).await
-            } else {
-                send_hyper_http1(tcp, req).await
-            }
-        })
-        .await
-        .map_err(|_| LooperError::Replay(format!("replay timed out after {:?}", self.timeout)))??;
+                    .map_err(|e| {
+                        LooperError::Replay(format!("connect {tcp_target}:{port} failed: {e}"))
+                    })?;
+
+                if use_tls {
+                    let connector = self.tls_connector()?;
+                    let server_name = ServerName::try_from(sni_target.clone()).map_err(|e| {
+                        LooperError::Replay(format!("invalid TLS server name '{sni_target}': {e}"))
+                    })?;
+                    let tls_stream = connector
+                        .connect(server_name, tcp)
+                        .await
+                        .map_err(|e| LooperError::Replay(format!("TLS handshake failed: {e}")))?;
+
+                    let negotiated_h2 =
+                        self.http2 && tls_stream.get_ref().1.alpn_protocol() == Some(b"h2");
+                    if negotiated_h2 {
+                        let req = build_hyper_request(
+                            exchange,
+                            &method,
+                            &host,
+                            port,
+                            true,
+                            &path_and_query,
+                            true,
+                        )?;
+                        let (st, hdrs, body) = send_hyper_http2(tls_stream, req).await?;
+                        Ok::<_, LooperError>(("HTTP/2".to_string(), st, hdrs, body))
+                    } else {
+                        let req = build_hyper_request(
+                            exchange,
+                            &method,
+                            &host,
+                            port,
+                            true,
+                            &path_and_query,
+                            false,
+                        )?;
+                        let (st, hdrs, body) = send_hyper_http1(tls_stream, req).await?;
+                        Ok::<_, LooperError>(("HTTP/1.1".to_string(), st, hdrs, body))
+                    }
+                } else {
+                    let req = build_hyper_request(
+                        exchange,
+                        &method,
+                        &host,
+                        port,
+                        false,
+                        &path_and_query,
+                        false,
+                    )?;
+                    let (st, hdrs, body) = send_hyper_http1(tcp, req).await?;
+                    Ok::<_, LooperError>(("HTTP/1.1".to_string(), st, hdrs, body))
+                }
+            })
+            .await
+            .map_err(|_| {
+                LooperError::Replay(format!("replay timed out after {:?}", self.timeout))
+            })??;
 
         let duration_ms = started.elapsed().as_millis() as u64;
         let content_type = res_headers
@@ -279,7 +349,7 @@ impl ReplayClient {
             method: exchange.method.clone(),
             path: exchange.path.clone(),
             query: exchange.query.clone(),
-            http_version: "HTTP/1.1".to_string(),
+            http_version,
             req_headers: exchange.req_headers.clone(),
             req_body: exchange.req_body.clone(),
             status: Some(status),
@@ -305,15 +375,19 @@ impl ReplayClient {
         let started = Instant::now();
         let timestamp_ms = Utc::now().timestamp_millis();
 
+        let tcp_target = self.connect_host.as_deref().unwrap_or(host);
+        let sni_target = self.sni.as_deref().unwrap_or(host);
         let (status, res_headers, res_body) = tokio::time::timeout(self.timeout, async {
-            let tcp = TcpStream::connect((host, port))
+            let tcp = TcpStream::connect((tcp_target, port))
                 .await
-                .map_err(|e| LooperError::Replay(format!("connect {host}:{port} failed: {e}")))?;
+                .map_err(|e| {
+                    LooperError::Replay(format!("connect {tcp_target}:{port} failed: {e}"))
+                })?;
 
             if use_tls {
                 let connector = self.tls_connector()?;
-                let server_name = ServerName::try_from(host.to_string()).map_err(|e| {
-                    LooperError::Replay(format!("invalid TLS server name '{host}': {e}"))
+                let server_name = ServerName::try_from(sni_target.to_string()).map_err(|e| {
+                    LooperError::Replay(format!("invalid TLS server name '{sni_target}': {e}"))
                 })?;
                 let mut tls_stream = connector
                     .connect(server_name, tcp)
@@ -366,7 +440,7 @@ impl ReplayClient {
             .with_safe_default_protocol_versions()
             .map_err(|e| LooperError::Replay(format!("TLS config error: {e}")))?;
 
-        let config = if self.accept_invalid_certs {
+        let mut config = if self.accept_invalid_certs {
             builder
                 .dangerous()
                 .with_custom_certificate_verifier(Arc::new(NoCertificateVerification))
@@ -379,8 +453,196 @@ impl ReplayClient {
                 .with_no_client_auth()
         };
 
+        if self.http2 {
+            config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+        } else {
+            config.alpn_protocols = vec![b"http/1.1".to_vec()];
+        }
+
         Ok(TlsConnector::from(Arc::new(config)))
     }
+}
+
+fn build_hyper_request(
+    exchange: &HttpExchange,
+    method: &Method,
+    host: &str,
+    port: u16,
+    use_tls: bool,
+    path_and_query: &str,
+    for_http2: bool,
+) -> Result<Request<Full<Bytes>>> {
+    let default_port = (!use_tls && port == 80) || (use_tls && port == 443);
+    let authority = exchange
+        .req_headers
+        .iter()
+        .find(|h| h.name.eq_ignore_ascii_case("host"))
+        .map(|h| h.value.clone())
+        .unwrap_or_else(|| {
+            if default_port {
+                host.to_string()
+            } else {
+                format!("{host}:{port}")
+            }
+        });
+
+    let uri_str = if for_http2 {
+        let scheme = if use_tls { "https" } else { "http" };
+        format!("{scheme}://{authority}{path_and_query}")
+    } else {
+        path_and_query.to_string()
+    };
+    let uri: Uri = uri_str
+        .parse()
+        .map_err(|e| LooperError::Replay(format!("invalid URI '{uri_str}': {e}")))?;
+
+    let mut req_builder = Request::builder().method(method.clone()).uri(uri);
+    let mut has_host = false;
+    let mut has_content_length = false;
+
+    for h in &exchange.req_headers {
+        if h.name.eq_ignore_ascii_case("host") {
+            has_host = true;
+            if for_http2 {
+                // HTTP/2 carries authority in the :authority pseudo-header (derived from URI).
+                continue;
+            }
+        }
+        if for_http2
+            && (h.name.eq_ignore_ascii_case("connection")
+                || h.name.eq_ignore_ascii_case("keep-alive")
+                || h.name.eq_ignore_ascii_case("proxy-connection")
+                || h.name.eq_ignore_ascii_case("transfer-encoding")
+                || h.name.eq_ignore_ascii_case("upgrade"))
+        {
+            continue;
+        }
+        if h.name.eq_ignore_ascii_case("content-length") {
+            has_content_length = true;
+            continue;
+        }
+        let name = HeaderName::from_bytes(h.name.as_bytes()).map_err(|e| {
+            LooperError::Replay(format!("invalid header name '{}': {e}", h.name))
+        })?;
+        let val = HeaderValue::from_str(&h.value).map_err(|e| {
+            LooperError::Replay(format!("invalid header value for '{}': {e}", h.name))
+        })?;
+        req_builder = req_builder.header(name, val);
+    }
+
+    if !has_host && !for_http2 {
+        req_builder = req_builder.header(http::header::HOST, authority);
+    }
+
+    if has_content_length || !exchange.req_body.is_empty() {
+        req_builder = req_builder.header(
+            http::header::CONTENT_LENGTH,
+            exchange.req_body.len().to_string(),
+        );
+    }
+
+    let body = Full::new(Bytes::from(exchange.req_body.clone()));
+    req_builder
+        .body(body)
+        .map_err(|e| LooperError::Replay(format!("failed to build request: {e}")))
+}
+
+async fn send_hyper_http2<S>(
+    stream: S,
+    req: Request<Full<Bytes>>,
+) -> Result<(u16, Vec<HeaderPair>, Vec<u8>)>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let io = TokioIo::new(stream);
+    let (mut sender, conn) = hyper::client::conn::http2::handshake(TokioExecutor::new(), io)
+        .await
+        .map_err(|e| LooperError::Replay(format!("HTTP/2 handshake failed: {e}")))?;
+
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+
+    let res = sender
+        .send_request(req)
+        .await
+        .map_err(|e| LooperError::Replay(format!("HTTP/2 request failed: {e}")))?;
+
+    let status = res.status().as_u16();
+    let res_headers = res
+        .headers()
+        .iter()
+        .map(|(k, v)| HeaderPair::new(k.as_str(), v.to_str().unwrap_or_default()))
+        .collect::<Vec<_>>();
+
+    let collected = res
+        .into_body()
+        .collect()
+        .await
+        .map_err(|e| LooperError::Replay(format!("failed to read HTTP/2 response body: {e}")))?;
+    let res_body = collected.to_bytes().to_vec();
+
+    Ok((status, res_headers, res_body))
+}
+
+/// Encode key/value pairs as `application/x-www-form-urlencoded`.
+pub fn encode_form_urlencoded(fields: &[(String, String)]) -> Vec<u8> {
+    let mut ser = url::form_urlencoded::Serializer::new(String::new());
+    for (k, v) in fields {
+        ser.append_pair(k, v);
+    }
+    ser.finish().into_bytes()
+}
+
+/// A single part in a `multipart/form-data` request body.
+#[derive(Debug, Clone)]
+pub struct MultipartPart {
+    pub name: String,
+    pub filename: Option<String>,
+    pub content_type: Option<String>,
+    pub data: Vec<u8>,
+}
+
+/// Encode parts into exact RFC 7578 `multipart/form-data` wire bytes, returning `(content_type, body)`.
+pub fn encode_multipart_form(parts: &[MultipartPart], boundary: Option<&str>) -> (String, Vec<u8>) {
+    let b = boundary
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("----mbxlooper{:x}", Utc::now().timestamp_nanos_opt().unwrap_or(0)));
+    let mut out = Vec::new();
+    for p in parts {
+        out.extend_from_slice(format!("--{b}\r\n").as_bytes());
+        match &p.filename {
+            Some(fname) => {
+                let safe_name = p.name.replace('"', "\\\"");
+                let safe_file = fname.replace('"', "\\\"");
+                out.extend_from_slice(
+                    format!("Content-Disposition: form-data; name=\"{safe_name}\"; filename=\"{safe_file}\"\r\n")
+                        .as_bytes(),
+                );
+            }
+            None => {
+                let safe_name = p.name.replace('"', "\\\"");
+                out.extend_from_slice(
+                    format!("Content-Disposition: form-data; name=\"{safe_name}\"\r\n").as_bytes(),
+                );
+            }
+        }
+        if let Some(ct) = &p.content_type {
+            out.extend_from_slice(format!("Content-Type: {ct}\r\n").as_bytes());
+        }
+        out.extend_from_slice(b"\r\n");
+        out.extend_from_slice(&p.data);
+        out.extend_from_slice(b"\r\n");
+    }
+    out.extend_from_slice(format!("--{b}--\r\n").as_bytes());
+    (format!("multipart/form-data; boundary={b}"), out)
+}
+
+/// Gzip-compress raw bytes for `Content-Encoding: gzip` requests.
+pub fn gzip_bytes(raw: &[u8]) -> Result<Vec<u8>> {
+    let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+    enc.write_all(raw)?;
+    Ok(enc.finish()?)
 }
 
 async fn send_hyper_http1<S>(

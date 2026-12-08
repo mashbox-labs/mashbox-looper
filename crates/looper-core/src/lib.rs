@@ -199,7 +199,31 @@ pub struct MatchReplaceRule {
     pub replacement: String,
 }
 
-/// Named auth/session profile for multi-role replay and auth-matrix diffing.
+/// A single HTTP cookie stored in a `SessionProfile` jar with byte-exact value fidelity.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CookieEntry {
+    pub name: String,
+    /// Byte-exact cookie value (never URL-decoded, re-encoded, or stripped of quotes).
+    pub value: String,
+    #[serde(default)]
+    pub domain: Option<String>,
+    #[serde(default)]
+    pub path: Option<String>,
+    /// Absolute UTC expiration timestamp in milliseconds (`None` = session cookie).
+    #[serde(default)]
+    pub expires_ms: Option<i64>,
+    #[serde(default)]
+    pub http_only: bool,
+    #[serde(default)]
+    pub secure: bool,
+    #[serde(default)]
+    pub same_site: Option<String>,
+    /// Origin host that set this cookie (used for host-only cookies when `domain` is `None`).
+    #[serde(default)]
+    pub origin_host: Option<String>,
+}
+
+/// Named auth/session profile for multi-role replay, persistent cookie jars, and auth-matrix diffing.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionProfile {
     pub name: String,
@@ -208,6 +232,18 @@ pub struct SessionProfile {
     pub set_headers: BTreeMap<String, String>,
     /// Header names (case-insensitive) to strip (e.g., Cookie, Authorization for unauth role).
     pub remove_headers: Vec<String>,
+    /// Persistent named cookie jar entries (byte-exact values + domain/path/expiry/flags).
+    #[serde(default)]
+    pub cookies: Vec<CookieEntry>,
+}
+
+/// A saved multi-step request flow that can be replayed as one unit.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SavedFlow {
+    pub name: String,
+    pub description: Option<String>,
+    pub steps_json: String,
+    pub created_at_ms: i64,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
@@ -248,6 +284,15 @@ pub struct HistoryFilter {
     pub search: Option<String>, // FTS5 or substring query
     pub tag: Option<String>,
     pub source: Option<String>,
+    /// Filter by exact header name (case-insensitive) across request & response headers.
+    #[serde(default)]
+    pub header_name: Option<String>,
+    /// Filter by substring in header value (paired with `header_name` or any header).
+    #[serde(default)]
+    pub header_value: Option<String>,
+    /// Shorthand header filter: `"Set-Cookie: sid"` or `"Authorization: Bearer"`.
+    #[serde(default)]
+    pub header: Option<String>,
     pub limit: Option<usize>,
     pub offset: Option<usize>,
 }

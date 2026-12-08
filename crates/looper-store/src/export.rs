@@ -20,6 +20,7 @@ pub fn export_curl(ex: &HttpExchange) -> String {
     };
     parts.push(format!("curl -X {method}"));
 
+    let mut cookie_parts: Vec<&str> = Vec::new();
     for h in &ex.req_headers {
         if h.name.eq_ignore_ascii_case("host")
             || h.name.eq_ignore_ascii_case("content-length")
@@ -27,8 +28,19 @@ pub fn export_curl(ex: &HttpExchange) -> String {
         {
             continue;
         }
+        if h.name.eq_ignore_ascii_case("cookie") {
+            let trimmed = h.value.trim();
+            if !trimmed.is_empty() {
+                cookie_parts.push(trimmed);
+            }
+            continue;
+        }
         let header_line = format!("{}: {}", h.name, h.value);
         parts.push(format!("-H {}", posix_single_quote(&header_line)));
+    }
+    if !cookie_parts.is_empty() {
+        let joined = cookie_parts.join("; ");
+        parts.push(format!("-b {}", posix_single_quote(&joined)));
     }
 
     if !ex.req_body.is_empty() {

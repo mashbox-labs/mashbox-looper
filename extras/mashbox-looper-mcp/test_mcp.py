@@ -8,6 +8,8 @@ Uses only the Python 3 standard library.
 
 from __future__ import annotations
 
+import base64
+import gzip
 import http.server
 import json
 import os
@@ -15,6 +17,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 from typing import Any
@@ -37,12 +40,18 @@ def _find_test_binary() -> str:
 
 
 class _LoopbackHandler(http.server.BaseHTTPRequestHandler):
+    flaky_calls = 0
+
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
         return
 
     def _reply(self) -> None:
         length = int(self.headers.get("Content-Length", "0") or "0")
-        body = self.rfile.read(length).decode("utf-8", errors="replace") if length else ""
+        raw_body = self.rfile.read(length) if length else b""
+        content_encoding = (self.headers.get("Content-Encoding") or "").lower()
+        decoded_body_bytes = gzip.decompress(raw_body) if content_encoding == "gzip" else raw_body
+        body = decoded_body_bytes.decode("utf-8", errors="replace")
+
         if self.path == "/redirect":
             self.send_response(302)
             self.send_header("Location", "/final")
@@ -50,6 +59,83 @@ class _LoopbackHandler(http.server.BaseHTTPRequestHandler):
             self.send_header("Connection", "close")
             self.end_headers()
             return
+
+        if self.path == "/login-cookie":
+            payload = json.dumps(
+                {
+                    "nonce": "nonce-xyz-99",
+                    "user": {"id": 7, "name": "alice", "roles": ["admin", "ops"]},
+                    "items": [{"name": "alpha"}, {"name": "beta"}],
+                }
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Set-Cookie", "sid=a%2Bb+c; Path=/; HttpOnly")
+            self.send_header("Set-Cookie", 'quoted="x;y=1"; Path=/')
+            self.send_header("Set-Cookie", "shortlived=tok1; Max-Age=60; Path=/")
+            self.send_header("X-Nonce-Hdr", "hdr-nonce-77")
+            self.send_header("Content-Length", str(len(payload)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(payload)
+            return
+
+        if self.path == "/redirect-cookie":
+            self.send_response(302)
+            self.send_header("Location", "/whoami")
+            self.send_header("Set-Cookie", "hop_tok=h%2B1; Path=/")
+            self.send_header("Content-Length", "0")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            return
+
+        if self.path == "/flaky":
+            _LoopbackHandler.flaky_calls += 1
+            if _LoopbackHandler.flaky_calls == 1:
+                payload = b'{"error":"try again"}'
+                self.send_response(503)
+            else:
+                payload = b'{"ok":true,"attempt":2}'
+                self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(payload)
+            return
+
+        if self.path == "/big-html":
+            filler = "<div>" + ("A" * 2000) + "</div>\n"
+            html = (
+                "<html><head><title>Big Page</title><script>var secret=1;</script></head>"
+                "<body><h1>Welcome Looper</h1>"
+                + (filler * 22)
+                + "<p>TAIL_MARKER_END</p></body></html>"
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("X-Keep-Me", "visible")
+            self.send_header("X-Drop-Me", "hidden")
+            self.send_header("Content-Length", str(len(html)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(html)
+            return
+
+        if self.path == "/jwt":
+            h = base64.urlsafe_b64encode(b'{"alg":"HS256","typ":"JWT"}').decode("ascii")
+            p = base64.urlsafe_b64encode(b'{"code":"O9","sub":"u1","exp":2000000000}').decode("ascii")
+            tok = f"{h}.{p}.sig123"
+            payload = json.dumps({"token": tok}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("X-Auth-Jwt", f"Bearer {tok}")
+            self.send_header("Content-Length", str(len(payload)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(payload)
+            return
+
         payload = json.dumps(
             {
                 "method": self.command,
@@ -59,6 +145,9 @@ class _LoopbackHandler(http.server.BaseHTTPRequestHandler):
                 "user_agent": self.headers.get("User-Agent"),
                 "authorization": self.headers.get("Authorization"),
                 "cookie": self.headers.get("Cookie"),
+                "content_type": self.headers.get("Content-Type"),
+                "content_encoding": self.headers.get("Content-Encoding"),
+                "x_nonce": self.headers.get("X-Nonce"),
                 "body": body,
             }
         ).encode("utf-8")
@@ -567,6 +656,286 @@ class MashboxLooperMcpTests(unittest.TestCase):
         j3 = json.loads(p3.stdout)
         self.assertEqual(j3["kind"], "tree")
         self.assertGreaterEqual(j3["stats"]["visited_endpoints"], 2)
+
+    def test_06_all_22_features_end_to_end(self) -> None:
+        port = self.server.server_address[1]
+        hp = f"127.0.0.1:{port}"
+
+        # 1, 2, 4, 6: Persistent cookie jar auto-stores byte-exact Set-Cookie & surfaces expiry
+        login_res = self.client.call_tool(
+            "ml_replay",
+            {
+                "url": f"http://{hp}/login-cookie",
+                "profile": "jar-user",
+                "record": True,
+                "tags": ["auth", "login-step"],
+                "select_json": ["$.nonce", "$.items[*].name"],
+            },
+        )
+        self.assertTrue(login_res["saved"])
+        self.assertTrue(login_res["session"]["persisted"])
+        self.assertIn("sid", login_res["session"]["cookies_set"])
+        self.assertIn("quoted", login_res["session"]["cookies_set"])
+        # #10 JSONPath projection
+        proj = login_res["exchange"]["projected_json"]
+        self.assertEqual(proj["$.nonce"], "nonce-xyz-99")
+        self.assertEqual(proj["$.items[*].name"], ["alpha", "beta"])
+
+        # #2 & #6 Cookie jar inspection + expiry awareness
+        jar_info = self.client.call_tool(
+            "ml_project",
+            {"action": "cookies_list", "name": "jar-user"},
+        )
+        by_name = {c["name"]: c for c in jar_info["cookies"]}
+        self.assertEqual(by_name["sid"]["value_preview"], "a%2Bb+c")
+        self.assertEqual(by_name["quoted"]["value_preview"], '"x;y=1"')
+        self.assertTrue(by_name["sid"]["http_only"])
+        self.assertTrue(jar_info["expiring_soon"])
+
+        # Reuse jar-user automatically on next call (byte-exact cookie fidelity #4)
+        who_res = self.client.call_tool(
+            "ml_replay",
+            {"url": f"http://{hp}/whoami", "profile": "jar-user", "record": True},
+        )
+        who_body = json.loads(who_res["exchange"]["res_body"]["data"])
+        self.assertIn("sid=a%2Bb+c", who_body["cookie"])
+        self.assertIn('quoted="x;y=1"', who_body["cookie"])
+
+        # #5 Follow redirects with cookie persistence across hops
+        redir_res = self.client.call_tool(
+            "ml_replay",
+            {
+                "url": f"http://{hp}/redirect-cookie",
+                "profile": "jar-user",
+                "follow_redirects": True,
+                "record": True,
+            },
+        )
+        redir_body = json.loads(redir_res["exchange"]["res_body"]["data"])
+        self.assertIn("hop_tok=h%2B1", redir_body["cookie"])
+        self.assertIn("sid=a%2Bb+c", redir_body["cookie"])
+        self.assertIn("hop_tok", redir_res["session"]["cookies_set"])
+
+        # #3 Import / Export cookies (Playwright JSON format + file export)
+        export_path = str(Path(self.tmpdir.name) / "jar-export.json")
+        exp_res = self.client.call_tool(
+            "ml_project",
+            {"action": "profile_export", "name": "jar-user", "path": export_path},
+        )
+        self.assertTrue(exp_res["exported"])
+        self.assertTrue(Path(export_path).is_file())
+
+        imp_res = self.client.call_tool(
+            "ml_project",
+            {
+                "action": "profile_import",
+                "name": "browser-jar",
+                "cookies": [
+                    {"name": "pw_sid", "value": "p%2Bw+1", "domain": "127.0.0.1", "path": "/", "httpOnly": True}
+                ],
+            },
+        )
+        self.assertTrue(imp_res["ok"])
+        self.assertEqual(imp_res["cookie_count"], 1)
+
+        # #7, #8, #9: Multi-step request chain + {{var}} capture/templating + saved flows
+        chain_res = self.client.call_tool(
+            "ml_replay",
+            {
+                "profile": "chain-jar",
+                "record": True,
+                "steps": [
+                    {
+                        "name": "get-nonce",
+                        "url": f"http://{hp}/login-cookie",
+                        "extract": {"nonce": "json:$.nonce", "hdr_nonce": "header:X-Nonce-Hdr"},
+                    },
+                    {
+                        "name": "use-nonce",
+                        "url": f"http://{hp}/whoami?n={{{{nonce}}}}",
+                        "method": "POST",
+                        "headers": {"X-Nonce": "{{hdr_nonce}}"},
+                        "form": {"nonce": "{{nonce}}", "extra": "a+b"},
+                    },
+                ],
+            },
+        )
+        self.assertEqual(chain_res["mode"], "chain")
+        self.assertEqual(chain_res["steps_executed"], 2)
+        self.assertEqual(chain_res["vars"]["nonce"], "nonce-xyz-99")
+        step2_body = json.loads(chain_res["steps"][1]["exchange"]["res_body"]["data"])
+        self.assertIn("sid=a%2Bb+c", step2_body["cookie"])
+        self.assertEqual(step2_body["x_nonce"], "hdr-nonce-77")
+        self.assertEqual(step2_body["content_type"], "application/x-www-form-urlencoded")
+        self.assertIn("nonce=nonce-xyz-99", step2_body["body"])
+
+        # Save named flow & replay it (#9)
+        fsave = self.client.call_tool(
+            "ml_project",
+            {
+                "action": "flow_save",
+                "name": "quick-login",
+                "steps": [
+                    {"name": "s1", "url": f"http://{hp}/login-cookie", "extract": {"uid": "json:$.user.id"}},
+                    {"name": "s2", "url": f"http://{hp}/whoami?u={{{{uid}}}}"},
+                ],
+            },
+        )
+        self.assertTrue(fsave["ok"])
+        flist = self.client.call_tool("ml_project", {"action": "flow_list"})
+        self.assertTrue(any(f["name"] == "quick-login" for f in flist["flows"]))
+        fexec = self.client.call_tool("ml_replay", {"flow": "quick-login", "profile": "flow-jar"})
+        self.assertEqual(fexec["flow"], "quick-login")
+        self.assertEqual(fexec["vars"]["uid"], "7")
+
+        # #11 & #12: Preview modes (text, head_tail, headers_only) + auto body_to_file (>32KB) + select_headers
+        big_auto = self.client.call_tool(
+            "ml_replay",
+            {"url": f"http://{hp}/big-html", "record": True, "select_headers": ["X-Keep-Me"]},
+        )
+        big_id = big_auto["exchange"]["id"]
+        self.assertIn("res_body_file", big_auto["exchange"])
+        self.assertTrue(Path(big_auto["exchange"]["res_body_file"]).is_file())
+        self.assertEqual(len(big_auto["exchange"]["res_body_sha256"]), 64)
+        res_hdr_names = [h["name"].lower() for h in big_auto["exchange"]["res_headers"]]
+        self.assertEqual(res_hdr_names, ["x-keep-me"])
+
+        insp_text = self.client.call_tool(
+            "ml_inspect", {"id": big_id, "preview_mode": "text", "preview_bytes": 400}
+        )
+        self.assertEqual(insp_text["preview_mode"], "text")
+        self.assertIn("Welcome Looper", insp_text["res_body"])
+        self.assertNotIn("var secret=1", insp_text["res_body"])
+
+        insp_ht = self.client.call_tool(
+            "ml_inspect", {"id": big_id, "preview_mode": "head_tail", "preview_bytes": 200}
+        )
+        self.assertEqual(insp_ht["preview_mode"], "head_tail")
+        self.assertIn("TAIL_MARKER_END", insp_ht["res_body"])
+
+        insp_hdrs = self.client.call_tool(
+            "ml_inspect", {"id": big_id, "preview_mode": "headers_only"}
+        )
+        self.assertEqual(insp_hdrs["preview_mode"], "headers_only")
+        self.assertIsNone(insp_hdrs["res_body"])
+
+        # #13 Configurable timeout + retry/backoff
+        _LoopbackHandler.flaky_calls = 0
+        retry_res = self.client.call_tool(
+            "ml_replay",
+            {
+                "url": f"http://{hp}/flaky",
+                "timeout_ms": 60000,
+                "retries": 2,
+                "retry_backoff_ms": 50,
+            },
+        )
+        self.assertEqual(retry_res["exchange"]["status"], 200)
+
+        # #14 Per-host politeness rate limit
+        rl = self.client.call_tool(
+            "ml_proxy",
+            {"action": "set_rate_limit", "host": "127.0.0.1", "min_interval_ms": 80, "max_concurrency": 1},
+        )
+        self.assertTrue(rl["ok"])
+        t0 = time.monotonic()
+        self.client.call_tool("ml_replay", {"url": f"http://{hp}/whoami"})
+        self.client.call_tool("ml_replay", {"url": f"http://{hp}/whoami"})
+        self.assertGreaterEqual(time.monotonic() - t0, 0.07)
+        # Reset rate limit to 0 so rest of suite is fast
+        self.client.call_tool(
+            "ml_proxy",
+            {"action": "set_rate_limit", "host": "127.0.0.1", "min_interval_ms": 0, "max_concurrency": 0},
+        )
+
+        # #15 Multipart + gzip_body + raw body_base64
+        mp_res = self.client.call_tool(
+            "ml_replay",
+            {
+                "url": f"http://{hp}/whoami",
+                "method": "POST",
+                "multipart": [{"name": "file", "filename": "a.txt", "value": "hello-mp"}],
+            },
+        )
+        mp_body = json.loads(mp_res["exchange"]["res_body"]["data"])
+        self.assertIn("multipart/form-data; boundary=", mp_body["content_type"])
+        self.assertIn("hello-mp", mp_body["body"])
+
+        gz_res = self.client.call_tool(
+            "ml_replay",
+            {
+                "url": f"http://{hp}/whoami",
+                "method": "POST",
+                "body": "compressed-payload-123",
+                "gzip_body": True,
+            },
+        )
+        gz_body = json.loads(gz_res["exchange"]["res_body"]["data"])
+        self.assertEqual(gz_body["content_encoding"], "gzip")
+        self.assertEqual(gz_body["body"], "compressed-payload-123")
+
+        # #16 Separate Host header vs connect_host
+        vhost_res = self.client.call_tool(
+            "ml_replay",
+            {
+                "url": f"http://virtual.example.test:{port}/whoami",
+                "connect_host": "127.0.0.1",
+            },
+        )
+        vhost_body = json.loads(vhost_res["exchange"]["res_body"]["data"])
+        self.assertEqual(vhost_body["host"], f"virtual.example.test:{port}")
+
+        # #17 JWT decode preserves "O9" cleanly
+        jwt_res = self.client.call_tool("ml_replay", {"url": f"http://{hp}/jwt", "record": True})
+        jwts = jwt_res["exchange"]["jwts"]
+        self.assertGreaterEqual(len(jwts), 1)
+        self.assertEqual(jwts[0]["payload"]["code"], "O9")
+
+        # #18 Search by header name/value
+        h_search = self.client.call_tool(
+            "ml_history", {"header_name": "Set-Cookie", "header_value": "a%2Bb+c"}
+        )
+        self.assertGreaterEqual(h_search["count"], 1)
+
+        # #19 Diff request headers as well as response headers
+        d1 = self.client.call_tool(
+            "ml_replay",
+            {"url": f"http://{hp}/whoami", "headers": {"X-Diff-Test": "one"}, "record": True},
+        )["exchange"]["id"]
+        d2 = self.client.call_tool(
+            "ml_replay",
+            {"url": f"http://{hp}/whoami", "headers": {"X-Diff-Test": "two"}, "record": True},
+        )["exchange"]["id"]
+        diff_res = self.client.call_tool("ml_diff", {"id_a": d1, "id_b": d2})
+        self.assertTrue(
+            any(c["name"].lower() == "x-diff-test" for c in diff_res["diff"]["req_headers"]["changed"])
+        )
+
+        # #20 Tags on replay + don't record flag
+        before_stats = self.client.call_tool("ml_project", {"action": "stats"})["exchange_count"]
+        no_rec = self.client.call_tool(
+            "ml_replay", {"url": f"http://{hp}/whoami", "record": False}
+        )
+        self.assertFalse(no_rec["saved"])
+        after_stats = self.client.call_tool("ml_project", {"action": "stats"})["exchange_count"]
+        self.assertEqual(before_stats, after_stats)
+
+        tagged_hist = self.client.call_tool("ml_history", {"tag": "login-step"})
+        self.assertGreaterEqual(tagged_hist["count"], 1)
+
+        # #22 curl export including cookies + optional profile override
+        curl_res = self.client.call_tool(
+            "ml_project",
+            {"action": "export_curl", "id": who_res["exchange"]["id"]},
+        )
+        self.assertIn("-b '", curl_res["curl"])
+        self.assertIn("sid=a%2Bb+c", curl_res["curl"])
+
+        curl_prof = self.client.call_tool(
+            "ml_project",
+            {"action": "export_curl", "id": d1, "profile": "browser-jar"},
+        )
+        self.assertIn("pw_sid=p%2Bw+1", curl_prof["curl"])
 
 
 if __name__ == "__main__":

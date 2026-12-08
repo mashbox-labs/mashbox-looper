@@ -946,7 +946,7 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
 name = "looper-analyze"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "base64 0.22.1",
  "brotli",
@@ -961,7 +961,7 @@ dependencies = [
 
 [[package]]
 name = "looper-cli"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -971,6 +971,7 @@ dependencies = [
  "looper-proxy",
  "looper-replay",
  "looper-store",
+ "regex",
  "serde",
  "serde_json",
  "tokio",
@@ -981,7 +982,7 @@ dependencies = [
 
 [[package]]
 name = "looper-core"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "regex",
  "serde",
@@ -991,7 +992,7 @@ dependencies = [
 
 [[package]]
 name = "looper-proxy"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -1017,10 +1018,12 @@ dependencies = [
 
 [[package]]
 name = "looper-replay"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
+ "base64 0.22.1",
  "bytes",
  "chrono",
+ "flate2",
  "http",
  "http-body-util",
  "hyper",
@@ -1038,7 +1041,7 @@ dependencies = [
 
 [[package]]
 name = "looper-store"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "base64 0.22.1",
  "chrono",

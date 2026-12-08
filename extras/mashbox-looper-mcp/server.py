@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Any
 
 SERVER_NAME = "mashbox-looper-mcp"
-SERVER_VERSION = "0.3.0"
+SERVER_VERSION = "0.4.0"
 MODERN_PROTOCOL = "2026-07-28"
 LEGACY_PROTOCOLS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 ALL_PROTOCOLS = (MODERN_PROTOCOL, *LEGACY_PROTOCOLS)
@@ -31,14 +31,16 @@ PR_SET_PDEATHSIG = 1
 DEFAULT_PROJECT_REL = ".local/share/mashbox-looper/default.db"
 
 INSTRUCTIONS = (
-    "mashbox-looper: 7-tool HTTP/S, WebSocket & SSE proxy and web inspection MCP. "
-    "Workflow: ml_proxy(action='start'|'status'|'set_scope'|'set_rules'|'breakpoints'|'resolve_breakpoint'; "
-    "set_scope accepts include/exclude arrays OR rules:[{action:'include'|'exclude',pattern}]) -> "
-    "ml_history(query/host/method/status/path_prefix/in_scope_only) -> ml_inspect(id) -> "
-    "ml_replay(id OR url+method/headers/body/json OR raw/raw_http1; optional mutate_ids+profiles matrix) -> "
-    "ml_diff(id_a+id_b or id+profiles) -> "
+    "mashbox-looper: 7-tool HTTP/S (HTTP/1.1 & HTTP/2), WebSocket & SSE proxy, persistent cookie-jar replay & inspection MCP. "
+    "Workflow: ml_proxy(action='start'|'status'|'set_scope'|'set_rules'|'set_rate_limit'|'breakpoints'|'resolve_breakpoint'; "
+    "for browser capture pass proxy='looper' to browser_session) -> "
+    "ml_history(query/host/method/status/path_prefix/header_name/header_value/header/in_scope_only) -> "
+    "ml_inspect(id, optional select_json/select_headers/preview_mode/body_to_file) -> "
+    "ml_replay(url/id/raw OR steps chain OR named flow; profile auto-persists Set-Cookie byte-exact across calls & redirects; "
+    "supports {{var}} templates+extract, form/multipart/gzip/raw, sni/connect_host/http2, timeout_ms/retries, tags, output projection) -> "
+    "ml_diff(id_a+id_b or id+profiles; diffs req+res headers & body) -> "
     "ml_analyze(action='tree'|'expand'|'passive'|'sitemap'|'js_endpoints'|'openapi'|'trace') -> "
-    "ml_project(action='stats'|'tag'|'note'|'profile_set'|'finding_add'|'finding_list'|'export_har'|'import_har'|'import_burp')."
+    "ml_project(action='stats'|'tag'|'note'|'profile_set'|'profile_inspect'|'cookies_list'|'profile_import'|'profile_export'|'profile_from_exchange'|'flow_save'|'flow_list'|'flow_delete'|'finding_add'|'finding_list'|'export_curl'|'export_har'|'import_har'|'import_burp')."
 )
 
 # Compact 7-tool schema with accurate parameter names and concrete 1-line examples.
@@ -46,10 +48,11 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "ml_proxy",
         "description": (
-            "Control local HTTP/S, WS & SSE proxy: start, stop, status, set_scope, set_rules, "
+            "Control local HTTP/S, WS & SSE proxy: start, stop, status, set_scope, set_rules, set_rate_limit, "
             "breakpoints, resolve_breakpoint. "
-            "Simplest set_scope: {\"action\":\"set_scope\",\"include\":[\"api.example.com\"],\"exclude\":[\"*.sentry.io\"]} "
-            "(also accepts rules:[{\"action\":\"include\"|\"exclude\",\"pattern\":\"...\"}])."
+            "Simplest set_scope: {\"action\":\"set_scope\",\"include\":[\"api.example.com\"],\"exclude\":[\"*.sentry.io\"]}. "
+            "Per-host politeness: {\"action\":\"set_rate_limit\",\"host\":\"api.example.com\",\"min_interval_ms\":250,\"max_concurrency\":2}. "
+            "Browser bridge: start proxy, then call browser_session(action='open', proxy='looper')."
         ),
         "inputSchema": {
             "type": "object",
@@ -62,11 +65,15 @@ TOOLS: list[dict[str, Any]] = [
                         "status",
                         "set_scope",
                         "set_rules",
+                        "set_rate_limit",
                         "breakpoints",
                         "resolve_breakpoint",
                     ],
                 },
                 "listen": {"type": "string", "description": "Bind addr (default 127.0.0.1:8080)."},
+                "host": {"type": "string", "description": "Host pattern for set_rate_limit (e.g. 'api.example.com' or '*')."},
+                "min_interval_ms": {"type": "integer", "description": "Minimum ms between requests to host (0 disables)."},
+                "max_concurrency": {"type": "integer", "description": "Max concurrent in-flight requests to host (0 disables)."},
                 "include": {
                     "type": "array",
                     "items": {"type": "string"},
@@ -93,7 +100,7 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "ml_history",
-        "description": "FTS5 and structured search over captured HTTP traffic.",
+        "description": "FTS5, header-value, and structured search over captured HTTP traffic.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -103,6 +110,9 @@ TOOLS: list[dict[str, Any]] = [
                 "status": {"type": "integer"},
                 "path_prefix": {"type": "string"},
                 "tag": {"type": "string"},
+                "header_name": {"type": "string", "description": "Match exchanges with this request/response header name (case-insensitive, e.g. 'Set-Cookie', 'Location', 'Authorization')."},
+                "header_value": {"type": "string", "description": "Match exchanges whose header value contains this substring (pair with header_name or standalone)."},
+                "header": {"type": "string", "description": "Shorthand 'Name: substring' or header substring filter."},
                 "in_scope_only": {"type": "boolean"},
                 "limit": {"type": "integer"},
                 "offset": {"type": "integer"},
@@ -112,7 +122,7 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "ml_inspect",
-        "description": "Inspect full raw + decoded request/response, JWTs, GraphQL, and WS messages.",
+        "description": "Inspect full raw + decoded request/response, JWTs, GraphQL, WS messages, with optional JSONPath/header projection, preview modes, and body-to-file spill.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -121,6 +131,12 @@ TOOLS: list[dict[str, Any]] = [
                 "decode_jwt": {"type": "boolean"},
                 "decode_graphql": {"type": "boolean"},
                 "max_body_bytes": {"type": "integer"},
+                "select_json": {"description": "JSONPath/jq-style selector string or array (e.g. '$.user.id' or ['$.items[*].name']) to project JSON response body."},
+                "select_headers": {"type": "array", "items": {"type": "string"}, "description": "Header allow-list (case-insensitive) for response headers."},
+                "preview_mode": {"type": "string", "enum": ["full", "head_tail", "text", "headers_only"], "description": "Compact response mode: full, head_tail (first+last N bytes), text (HTML-to-text), or headers_only."},
+                "preview_bytes": {"type": "integer", "description": "Byte budget for head_tail / text / body_to_file previews (default 1024)."},
+                "body_to_file": {"type": "boolean", "description": "Force spilling response body to disk and returning path + sha256 + short preview."},
+                "body_to_file_bytes": {"type": "integer", "description": "Auto-spill response bodies larger than N bytes to disk (0 disables; default 32768)."},
             },
             "required": ["id"],
         },
@@ -129,32 +145,50 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "ml_replay",
         "description": (
-            "Replay an HTTP request or run a path-ID x profile mutation matrix. 3 simple modes: "
-            "(1) Structured: {\"url\":\"https://api.example.com/v1/me\",\"method\":\"GET\",\"headers\":{\"Accept\":\"application/json\"},\"record\":true}; "
-            "(2) Captured ID (optional path/header overrides or mutate_ids): {\"id\":42,\"mutate_ids\":[\"101\",\"102\"],\"profiles\":[\"user\",\"unauth\"],\"record\":true}; "
-            "(3) Raw HTTP/1.1: {\"raw\":\"GET /v1/me HTTP/1.1\\r\\nHost: api.example.com\\r\\n\\r\\n\",\"record\":true} "
-            "(CRLF or LF; Host/TLS auto-detected; raw_http1 and {host,port,use_tls,raw} object or JSON string also accepted)."
+            "Replay an HTTP request, run a multi-step chain (`steps`) or saved `flow`, or run a `mutate_ids` x `profiles` matrix. "
+            "Persistent sessions are ON by default: passing `profile` automatically sends stored byte-exact cookies/headers and persists any `Set-Cookie` (including across redirects) back to the profile. "
+            "Supports `{{var}}` templating + `extract`, `form`/`multipart`/`gzip_body`/`body_base64`/`raw`, `sni`/`connect_host`/`http2`, `timeout_ms` (up to 300s)/`retries`, `tags`, `record`, and output projection (`select_json`, `select_headers`, `preview_mode`, `body_to_file`)."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
                 "id": {"type": "integer", "description": "Captured exchange ID to replay (optional)."},
-                "url": {"type": "string", "description": "Full http(s):// URL for structured replay."},
-                "path": {"type": "string", "description": "Optional path override (e.g. /api/v1/stores/102)."},
+                "url": {"type": "string", "description": "Full http(s):// URL for structured replay (supports {{var}})."},
+                "path": {"type": "string", "description": "Optional path override (supports {{var}})."},
                 "method": {"type": "string", "description": "HTTP method (default GET)."},
-                "headers": {"description": "Header map {Name: Value} or array of 'Name: Value' strings."},
-                "body": {"type": "string", "description": "UTF-8 request body."},
-                "json": {"description": "JSON request body (auto-serializes + sets Content-Type: application/json)."},
+                "headers": {"description": "Header map {Name: Value} or array of 'Name: Value' strings (supports {{var}})."},
+                "body": {"type": "string", "description": "UTF-8 request body (supports {{var}})."},
+                "json": {"description": "JSON request body (auto-serializes + sets Content-Type: application/json; supports {{var}})."},
+                "form": {"description": "Object or [[k,v]] pairs encoded as application/x-www-form-urlencoded."},
+                "multipart": {"type": "array", "items": {"type": "object"}, "description": "Array of {name, value|data_base64, filename?, content_type?} encoded as multipart/form-data."},
+                "gzip_body": {"type": "boolean", "description": "Gzip-compress request body and set Content-Encoding: gzip."},
+                "body_base64": {"type": "string", "description": "Raw base64-encoded request body bytes."},
                 "raw": {
                     "description": "Raw HTTP/1.1 string (CRLF or LF, Host auto-detected) or {host,port,use_tls,raw} object/JSON string.",
                 },
                 "raw_http1": {
                     "description": "Alias for raw (HTTP/1.1 string or {host,port,use_tls,raw} object/JSON string).",
                 },
+                "steps": {
+                    "type": "array",
+                    "items": {"type": "object"},
+                    "description": "Sequential request chain (up to 30 steps) sharing one live cookie jar and {{var}} map. Each step supports url/id/raw, method, headers, body/json/form/multipart, extract, tags, output options.",
+                },
+                "flow": {"type": "string", "description": "Saved flow name (created via ml_project action='flow_save') to execute."},
+                "vars": {"type": "object", "description": "Initial template variables for {{var}} substitution."},
+                "extract": {"type": "object", "description": "Extract vars from response: {var: 'json:$.tok' | 'regex:...' | 'header:X-Tok' | 'cookie:sid' | 'status'}."},
+                "stop_on_error": {"type": "boolean", "description": "Stop chain on first transport error (default true)."},
                 "host": {"type": "string", "description": "Optional target host override."},
                 "port": {"type": "integer", "description": "Optional target port override (default 443/80)."},
                 "use_tls": {"type": "boolean", "description": "Optional TLS override (default true unless http:// or port 80)."},
-                "profile": {"type": "string", "description": "Saved session profile name."},
+                "sni": {"type": "string", "description": "Optional TLS SNI hostname distinct from the HTTP Host header."},
+                "connect_host": {"type": "string", "description": "Optional TCP dial host/IP distinct from Host header and SNI."},
+                "http2": {"type": "boolean", "description": "Negotiate HTTP/2 over TLS ALPN h2 (default false = HTTP/1.1)."},
+                "timeout_ms": {"type": "integer", "description": "Per-request timeout in ms (500..300000, default 30000)."},
+                "retries": {"type": "integer", "description": "Retry count on transport error or 429/502/503/504 (0..5, default 0)."},
+                "retry_backoff_ms": {"type": "integer", "description": "Base exponential backoff in ms for retries (default 500)."},
+                "profile": {"type": "string", "description": "Named session profile (auto-loads cookies+headers and auto-persists Set-Cookie updates by default)."},
+                "persist_session": {"type": "boolean", "description": "Persist Set-Cookie updates back to `profile` (default true)."},
                 "profiles": {
                     "type": "array",
                     "items": {"type": "string"},
@@ -168,17 +202,24 @@ TOOLS: list[dict[str, Any]] = [
                 "mutate_target": {"type": "string", "description": "Optional exact substring in path to swap during mutate_ids."},
                 "max_requests": {"type": "integer", "description": "Max mutation-matrix requests (default 25, hard cap 50)."},
                 "rate_limit_ms": {"type": "integer", "description": "Delay between matrix requests in ms (default 50, min 25)."},
-                "follow_redirects": {"type": "boolean", "description": "Follow 3xx redirects (default false)."},
-                "record": {"type": "boolean", "description": "Save replayed exchange to project store (alias: save)."},
+                "follow_redirects": {"type": "boolean", "description": "Follow 3xx redirects while carrying & persisting Set-Cookie across hops (default false)."},
+                "record": {"type": "boolean", "description": "Save replayed exchange(s) to history store (alias: save; set false to keep history clean)."},
                 "save": {"type": "boolean", "description": "Alias for record."},
+                "tags": {"type": "array", "items": {"type": "string"}, "description": "Tags/labels to attach to recorded exchange(s)."},
                 "accept_invalid_certs": {"type": "boolean"},
+                "select_json": {"description": "JSONPath/jq-style selector(s) to project JSON response body."},
+                "select_headers": {"type": "array", "items": {"type": "string"}, "description": "Response header allow-list."},
+                "preview_mode": {"type": "string", "enum": ["full", "head_tail", "text", "headers_only"], "description": "Compact response preview mode."},
+                "preview_bytes": {"type": "integer", "description": "Preview byte budget (default 1024)."},
+                "body_to_file": {"type": "boolean", "description": "Force spilling response body to file + sha256 + short preview."},
+                "body_to_file_bytes": {"type": "integer", "description": "Auto-spill response bodies larger than N bytes (0 disables; default 32768)."},
             },
         },
         "annotations": {"readOnlyHint": False},
     },
     {
         "name": "ml_diff",
-        "description": "Semantic two-exchange diff OR multi-role auth-matrix replay & diff.",
+        "description": "Semantic two-exchange diff (request headers, response headers, and JSON/text/binary body) OR multi-role auth-matrix replay & diff.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -224,7 +265,11 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "ml_project",
-        "description": "Project stats, tags, notes, session profiles, findings, HAR/Burp/cURL/Markdown import/export.",
+        "description": (
+            "Project stats, tags, notes, persistent session profiles & cookie jars "
+            "(profile_set, profile_list, profile_inspect/cookies_list, profile_import, profile_export, profile_from_exchange, profile_delete), "
+            "named flows (flow_save, flow_list, flow_delete), findings, and HAR/Burp/cURL/Markdown import/export."
+        ),
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -236,7 +281,15 @@ TOOLS: list[dict[str, Any]] = [
                         "note",
                         "profile_set",
                         "profile_list",
+                        "profile_inspect",
+                        "cookies_list",
+                        "profile_import",
+                        "profile_export",
+                        "profile_from_exchange",
                         "profile_delete",
+                        "flow_save",
+                        "flow_list",
+                        "flow_delete",
                         "finding_add",
                         "finding_list",
                         "export_har",
@@ -250,10 +303,16 @@ TOOLS: list[dict[str, Any]] = [
                 },
                 "id": {"type": "integer"},
                 "name": {"type": "string"},
-                "value": {"type": "string"},
+                "description": {"type": "string"},
+                "value": {"description": "Tag/note/finding text, or raw cookies/Cookie header/Netscape cookies.txt for profile_import."},
                 "headers": {"type": "object"},
-                "cookies": {"type": "object"},
+                "cookies": {"description": "Cookie map {k:v} for profile_set, or Playwright/Chrome cookie JSON array / Looper profile JSON for profile_import."},
+                "json": {"description": "JSON payload for profile_import or import_har."},
+                "merge": {"type": "boolean", "description": "Merge into existing profile instead of replacing (for profile_set, profile_import, profile_from_exchange)."},
                 "strip_headers": {"type": "array", "items": {"type": "string"}},
+                "profile": {"type": "string", "description": "Optional profile name to apply during export_curl."},
+                "steps": {"type": "array", "items": {"type": "object"}, "description": "Step array for flow_save."},
+                "exchange_ids": {"type": "array", "items": {"type": "integer"}, "description": "Recorded exchange IDs to build a flow for flow_save."},
                 "severity": {"type": "string", "enum": ["info", "low", "medium", "high", "critical"]},
                 "path": {"type": "string"},
                 "host": {"type": "string"},
@@ -270,6 +329,7 @@ PROXY_ACTION_MAP = {
     "status": "proxy_status",
     "set_scope": "proxy_set_scope",
     "set_rules": "proxy_set_rules",
+    "set_rate_limit": "proxy_set_rate_limit",
     "breakpoints": "proxy_breakpoints",
     "resolve_breakpoint": "proxy_resolve_breakpoint",
 }
@@ -489,9 +549,12 @@ def _handle_tool(daemon: LooperDaemon, name: str, args: dict[str, Any]) -> str:
 
     if name == "ml_replay":
         params = {k: v for k, v in args.items() if v is not None}
-        if not any(k in params for k in ("id", "url", "raw", "raw_http1", "raw_request", "request")):
+        if not any(
+            k in params
+            for k in ("id", "url", "raw", "raw_http1", "raw_request", "request", "steps", "flow")
+        ):
             raise ValueError(
-                'ml_replay requires one of `url`, `id`, or `raw`/`raw_http1`. '
+                'ml_replay requires one of `url`, `id`, `raw`/`raw_http1`, `steps`, or `flow`. '
                 'Simplest call: {"url":"https://api.example.com/v1/me","method":"GET","record":true}'
             )
         res = daemon.call("replay", params)

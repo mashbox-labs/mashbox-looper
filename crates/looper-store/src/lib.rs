@@ -7,8 +7,9 @@ mod har;
 pub use export::{export_burp_xml, export_curl, export_markdown, export_raw_http};
 
 use looper_core::{
-    ExchangeSummary, Finding, HeaderPair, HistoryFilter, HttpExchange, LooperError,
-    MatchReplaceRule, Result, ScopeRule, SessionProfile, Severity, WsDirection, WsMessage,
+    CookieEntry, ExchangeSummary, Finding, HeaderPair, HistoryFilter, HttpExchange, LooperError,
+    MatchReplaceRule, Result, SavedFlow, ScopeRule, SessionProfile, Severity, WsDirection,
+    WsMessage,
 };
 use rusqlite::{params, types::Value, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -55,6 +56,26 @@ impl LooperStore {
         .map_err(store_err)?;
 
         conn.execute_batch(SCHEMA_SQL).map_err(store_err)?;
+
+        // Non-destructive migration for existing project DBs: add `cookies_json` to `sessions`.
+        let has_cookies_col: bool = {
+            let mut stmt = conn
+                .prepare("PRAGMA table_info(sessions)")
+                .map_err(store_err)?;
+            let cols: Vec<String> = stmt
+                .query_map([], |r| r.get::<_, String>(1))
+                .map_err(store_err)?
+                .filter_map(|r| r.ok())
+                .collect();
+            cols.iter().any(|c| c == "cookies_json")
+        };
+        if !has_cookies_col {
+            conn.execute(
+                "ALTER TABLE sessions ADD COLUMN cookies_json TEXT NOT NULL DEFAULT '[]'",
+                [],
+            )
+            .map_err(store_err)?;
+        }
 
         Ok(Self {
             conn: Mutex::new(conn),
@@ -310,6 +331,77 @@ impl LooperStore {
             values.push(Value::Text(source.clone()));
         }
 
+        // Exact header search across both req_headers and res_headers (JSON arrays of {name, value})
+        let (eff_hname, eff_hval): (Option<String>, Option<String>) =
+            if let Some(ref raw_h) = filter.header {
+                if let Some((n, v)) = raw_h.split_once(':') {
+                    let n = n.trim();
+                    let v = v.trim();
+                    (
+                        filter.header_name.clone().or_else(|| {
+                            if n.is_empty() {
+                                None
+                            } else {
+                                Some(n.to_string())
+                            }
+                        }),
+                        filter.header_value.clone().or_else(|| {
+                            if v.is_empty() {
+                                None
+                            } else {
+                                Some(v.to_string())
+                            }
+                        }),
+                    )
+                } else {
+                    let t = raw_h.trim();
+                    (
+                        filter.header_name.clone(),
+                        filter.header_value.clone().or_else(|| {
+                            if t.is_empty() {
+                                None
+                            } else {
+                                Some(t.to_string())
+                            }
+                        }),
+                    )
+                }
+            } else {
+                (filter.header_name.clone(), filter.header_value.clone())
+            };
+
+        match (eff_hname, eff_hval) {
+            (Some(hn), Some(hv)) => {
+                conditions.push(
+                    "(EXISTS (SELECT 1 FROM json_each(e.req_headers) WHERE LOWER(json_extract(value, '$.name')) = LOWER(?) AND LOWER(json_extract(value, '$.value')) LIKE '%' || LOWER(?) || '%') \
+                     OR EXISTS (SELECT 1 FROM json_each(e.res_headers) WHERE LOWER(json_extract(value, '$.name')) = LOWER(?) AND LOWER(json_extract(value, '$.value')) LIKE '%' || LOWER(?) || '%'))",
+                );
+                values.push(Value::Text(hn.clone()));
+                values.push(Value::Text(hv.clone()));
+                values.push(Value::Text(hn));
+                values.push(Value::Text(hv));
+            }
+            (Some(hn), None) => {
+                conditions.push(
+                    "(EXISTS (SELECT 1 FROM json_each(e.req_headers) WHERE LOWER(json_extract(value, '$.name')) = LOWER(?)) \
+                     OR EXISTS (SELECT 1 FROM json_each(e.res_headers) WHERE LOWER(json_extract(value, '$.name')) = LOWER(?)))",
+                );
+                values.push(Value::Text(hn.clone()));
+                values.push(Value::Text(hn));
+            }
+            (None, Some(hv)) => {
+                conditions.push(
+                    "(EXISTS (SELECT 1 FROM json_each(e.req_headers) WHERE LOWER(json_extract(value, '$.value')) LIKE '%' || LOWER(?) || '%' OR LOWER(json_extract(value, '$.name')) LIKE '%' || LOWER(?) || '%') \
+                     OR EXISTS (SELECT 1 FROM json_each(e.res_headers) WHERE LOWER(json_extract(value, '$.value')) LIKE '%' || LOWER(?) || '%' OR LOWER(json_extract(value, '$.name')) LIKE '%' || LOWER(?) || '%'))",
+                );
+                values.push(Value::Text(hv.clone()));
+                values.push(Value::Text(hv.clone()));
+                values.push(Value::Text(hv.clone()));
+                values.push(Value::Text(hv));
+            }
+            (None, None) => {}
+        }
+
         if !conditions.is_empty() {
             sql.push_str(" WHERE ");
             sql.push_str(&conditions.join(" AND "));
@@ -507,18 +599,21 @@ impl LooperStore {
         let conn = self.lock_conn()?;
         let set_headers = serde_json::to_string(&profile.set_headers)?;
         let remove_headers = serde_json::to_string(&profile.remove_headers)?;
+        let cookies_json = serde_json::to_string(&profile.cookies)?;
         conn.execute(
-            "INSERT INTO sessions (name, description, set_headers, remove_headers)
-             VALUES (?1, ?2, ?3, ?4)
+            "INSERT INTO sessions (name, description, set_headers, remove_headers, cookies_json)
+             VALUES (?1, ?2, ?3, ?4, ?5)
              ON CONFLICT(name) DO UPDATE SET
                  description = excluded.description,
                  set_headers = excluded.set_headers,
-                 remove_headers = excluded.remove_headers",
+                 remove_headers = excluded.remove_headers,
+                 cookies_json = excluded.cookies_json",
             params![
                 profile.name,
                 profile.description,
                 set_headers,
                 remove_headers,
+                cookies_json,
             ],
         )
         .map_err(store_err)?;
@@ -530,7 +625,7 @@ impl LooperStore {
         let conn = self.lock_conn()?;
         let row = conn
             .query_row(
-                "SELECT name, description, set_headers, remove_headers
+                "SELECT name, description, set_headers, remove_headers, cookies_json
                  FROM sessions WHERE name = ?1",
                 params![name],
                 |r| {
@@ -539,22 +634,26 @@ impl LooperStore {
                         r.get::<_, Option<String>>(1)?,
                         r.get::<_, String>(2)?,
                         r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
                     ))
                 },
             )
             .optional()
             .map_err(store_err)?;
 
-        let Some((name, description, set_headers_json, remove_headers_json)) = row else {
+        let Some((name, description, set_headers_json, remove_headers_json, cookies_json)) = row
+        else {
             return Ok(None);
         };
         let set_headers: BTreeMap<String, String> = serde_json::from_str(&set_headers_json)?;
         let remove_headers: Vec<String> = serde_json::from_str(&remove_headers_json)?;
+        let cookies: Vec<CookieEntry> = serde_json::from_str(&cookies_json).unwrap_or_default();
         Ok(Some(SessionProfile {
             name,
             description,
             set_headers,
             remove_headers,
+            cookies,
         }))
     }
 
@@ -563,7 +662,7 @@ impl LooperStore {
         let conn = self.lock_conn()?;
         let mut stmt = conn
             .prepare(
-                "SELECT name, description, set_headers, remove_headers
+                "SELECT name, description, set_headers, remove_headers, cookies_json
                  FROM sessions ORDER BY name ASC",
             )
             .map_err(store_err)?;
@@ -575,21 +674,24 @@ impl LooperStore {
                     r.get::<_, Option<String>>(1)?,
                     r.get::<_, String>(2)?,
                     r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
                 ))
             })
             .map_err(store_err)?;
 
         let mut out = Vec::new();
         for row in rows {
-            let (name, description, set_headers_json, remove_headers_json) =
+            let (name, description, set_headers_json, remove_headers_json, cookies_json) =
                 row.map_err(store_err)?;
             let set_headers: BTreeMap<String, String> = serde_json::from_str(&set_headers_json)?;
             let remove_headers: Vec<String> = serde_json::from_str(&remove_headers_json)?;
+            let cookies: Vec<CookieEntry> = serde_json::from_str(&cookies_json).unwrap_or_default();
             out.push(SessionProfile {
                 name,
                 description,
                 set_headers,
                 remove_headers,
+                cookies,
             });
         }
         Ok(out)
@@ -600,6 +702,73 @@ impl LooperStore {
         let conn = self.lock_conn()?;
         let changed = conn
             .execute("DELETE FROM sessions WHERE name = ?1", params![name])
+            .map_err(store_err)?;
+        Ok(changed > 0)
+    }
+
+    /// Insert or update a named multi-step flow.
+    pub fn upsert_flow(&self, flow: &SavedFlow) -> Result<()> {
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "INSERT INTO flows (name, description, steps_json, created_at_ms)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(name) DO UPDATE SET
+                 description = excluded.description,
+                 steps_json = excluded.steps_json,
+                 created_at_ms = excluded.created_at_ms",
+            params![flow.name, flow.description, flow.steps_json, flow.created_at_ms],
+        )
+        .map_err(store_err)?;
+        Ok(())
+    }
+
+    /// Fetch a saved flow by name.
+    pub fn get_flow(&self, name: &str) -> Result<Option<SavedFlow>> {
+        let conn = self.lock_conn()?;
+        conn.query_row(
+            "SELECT name, description, steps_json, created_at_ms FROM flows WHERE name = ?1",
+            params![name],
+            |r| {
+                Ok(SavedFlow {
+                    name: r.get(0)?,
+                    description: r.get(1)?,
+                    steps_json: r.get(2)?,
+                    created_at_ms: r.get(3)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(store_err)
+    }
+
+    /// List all saved flows sorted by name.
+    pub fn list_flows(&self) -> Result<Vec<SavedFlow>> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn
+            .prepare("SELECT name, description, steps_json, created_at_ms FROM flows ORDER BY name ASC")
+            .map_err(store_err)?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(SavedFlow {
+                    name: r.get(0)?,
+                    description: r.get(1)?,
+                    steps_json: r.get(2)?,
+                    created_at_ms: r.get(3)?,
+                })
+            })
+            .map_err(store_err)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(store_err)?);
+        }
+        Ok(out)
+    }
+
+    /// Delete a saved flow by name.
+    pub fn delete_flow(&self, name: &str) -> Result<bool> {
+        let conn = self.lock_conn()?;
+        let changed = conn
+            .execute("DELETE FROM flows WHERE name = ?1", params![name])
             .map_err(store_err)?;
         Ok(changed > 0)
     }
@@ -809,7 +978,15 @@ CREATE TABLE IF NOT EXISTS sessions (
     name TEXT PRIMARY KEY,
     description TEXT,
     set_headers TEXT NOT NULL,
-    remove_headers TEXT NOT NULL
+    remove_headers TEXT NOT NULL,
+    cookies_json TEXT NOT NULL DEFAULT '[]'
+);
+
+CREATE TABLE IF NOT EXISTS flows (
+    name TEXT PRIMARY KEY,
+    description TEXT,
+    steps_json TEXT NOT NULL,
+    created_at_ms INTEGER NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS findings (
@@ -1190,6 +1367,7 @@ mod tests {
             description: Some("Admin role".into()),
             set_headers: headers,
             remove_headers: vec!["X-Guest".into()],
+            cookies: Vec::new(),
         };
         store.upsert_session(&profile).unwrap();
         let loaded = store.get_session("admin").unwrap().unwrap();
@@ -1242,6 +1420,55 @@ mod tests {
         assert_eq!(stats.session_count, 0);
         assert_eq!(stats.finding_count, 1);
         assert_eq!(stats.unique_hosts, 1);
+    }
+
+    #[test]
+    fn header_value_search_and_flows_crud() {
+        let store = LooperStore::open_in_memory().unwrap();
+        let mut hdr_ex = sample_exchange(
+            "hdr.example.com",
+            "GET",
+            "/me",
+            Some(200),
+            b"",
+            b"{}",
+            Some("application/json"),
+            "proxy",
+        );
+        hdr_ex
+            .res_headers
+            .push(HeaderPair::new("Set-Cookie", "sid=abc%2B1; Path=/"));
+        store.insert_exchange(&hdr_ex).unwrap();
+
+        let hdr_matches = store
+            .query_history(&HistoryFilter {
+                header_name: Some("Set-Cookie".into()),
+                header_value: Some("abc%2B1".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(hdr_matches.len(), 1);
+        let hdr_miss = store
+            .query_history(&HistoryFilter {
+                header_name: Some("Set-Cookie".into()),
+                header_value: Some("nope".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(hdr_miss.is_empty());
+
+        let flow = SavedFlow {
+            name: "login-flow".into(),
+            description: Some("2-step login".into()),
+            steps_json: r#"[{"url":"https://api.example.com/login"}]"#.into(),
+            created_at_ms: 1234,
+        };
+        store.upsert_flow(&flow).unwrap();
+        let loaded_flow = store.get_flow("login-flow").unwrap().unwrap();
+        assert_eq!(loaded_flow.description.as_deref(), Some("2-step login"));
+        assert_eq!(store.list_flows().unwrap().len(), 1);
+        assert!(store.delete_flow("login-flow").unwrap());
+        assert!(!store.delete_flow("login-flow").unwrap());
     }
 
     #[test]

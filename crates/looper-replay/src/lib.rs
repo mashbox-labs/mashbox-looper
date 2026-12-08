@@ -5,6 +5,7 @@ pub mod chain;
 pub mod client;
 pub mod diff;
 pub mod repro;
+pub mod session;
 
 pub use auth_matrix::{
     run_auth_matrix, AuthAnomaly, AuthMatrixEntry, AuthMatrixReport, AuthMatrixRunner,
@@ -12,7 +13,8 @@ pub use auth_matrix::{
 };
 pub use chain::{extract_token, run_token_chain, TokenChainRule, TokenExtractor};
 pub use client::{
-    apply_overrides, apply_session_profile, ReplayClient, ReplayOverrides, ReplayRequest,
+    apply_overrides, apply_session_profile, encode_form_urlencoded, encode_multipart_form,
+    gzip_bytes, MultipartPart, ReplayClient, ReplayOverrides, ReplayRequest,
 };
 pub use diff::{
     diff_exchanges, BodyDiff, ExchangeDiff, HeaderChange, HeaderDiff, JsonChange, JsonDiff,
@@ -21,6 +23,13 @@ pub use diff::{
 pub use repro::{
     run_repro_suite, ReproAssertion, ReproAssertionFailure, ReproCase, ReproCaseResult, ReproSuite,
     ReproSuiteReport,
+};
+pub use session::{
+    apply_set_cookies_to_headers, apply_set_cookies_to_map, apply_set_cookies_to_profile,
+    apply_set_cookies_to_profile_with_origin, cookie_matches_host, cookie_matches_path,
+    extract_auth_profile_from_exchange, extract_set_cookies, format_cookie_header,
+    import_profile_payload, inspect_profile_session, parse_cookie_header, parse_set_cookie,
+    ParsedSetCookie, SessionUpdate,
 };
 
 #[cfg(test)]
@@ -83,6 +92,7 @@ mod tests {
             description: None,
             set_headers,
             remove_headers: vec!["cookie".to_string()],
+            cookies: Vec::new(),
         };
 
         let out = apply_session_profile(&ex, &profile);
@@ -263,6 +273,7 @@ mod tests {
                 description: Some("Strips auth".to_string()),
                 set_headers: BTreeMap::new(),
                 remove_headers: vec!["Authorization".to_string()],
+                cookies: Vec::new(),
             },
             SessionProfile {
                 name: "low-priv-user".to_string(),
@@ -272,6 +283,7 @@ mod tests {
                     "Bearer user".to_string(),
                 )]),
                 remove_headers: Vec::new(),
+                cookies: Vec::new(),
             },
         ];
 
@@ -390,6 +402,7 @@ mod tests {
                 "Bearer expired-token".to_string(),
             )]),
             remove_headers: Vec::new(),
+            cookies: Vec::new(),
         };
 
         let (updated_profile, token) = run_token_chain(&client, &rule, &base_profile)
@@ -545,6 +558,7 @@ mod tests {
                         description: None,
                         set_headers: BTreeMap::new(),
                         remove_headers: vec!["Authorization".to_string()],
+                        cookies: Vec::new(),
                     }),
                     assertions: vec![
                         ReproAssertion::StatusEquals(403),

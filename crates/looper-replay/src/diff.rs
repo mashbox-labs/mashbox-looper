@@ -64,6 +64,7 @@ pub struct ExchangeDiff {
     pub candidate_body_len: usize,
     pub body_len_delta: i64,
     pub duration_delta_ms: i64,
+    pub req_headers: HeaderDiff,
     pub headers: HeaderDiff,
     pub body: BodyDiff,
     pub similarity: f64,
@@ -91,6 +92,7 @@ impl SemanticDiff {
     }
 
     pub fn diff(&self, baseline: &HttpExchange, candidate: &HttpExchange) -> ExchangeDiff {
+        let req_headers = diff_headers(&baseline.req_headers, &candidate.req_headers);
         let headers = diff_headers(&baseline.res_headers, &candidate.res_headers);
         let status_changed = baseline.status != candidate.status;
         let baseline_body_len = baseline.res_body.len();
@@ -126,6 +128,7 @@ impl SemanticDiff {
             candidate_body_len,
             body_len_delta,
             duration_delta_ms,
+            req_headers,
             headers,
             body,
             similarity,
