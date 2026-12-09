@@ -16,7 +16,7 @@ The 7-tool MCP schema is self-describing (`ml_proxy`, `ml_history`, `ml_inspect`
    ml_proxy({"action": "set_rate_limit", "host": "api.example.com", "min_interval_ms": 200, "max_concurrency": 2})
    ```
    **Browser Bridge (auto-capture real browser traffic through Looper):**
-   Start `ml_proxy(action="start")`, then open a browser window routed through Looper:
+   Start `ml_proxy(action="start")`, then use any isolated/persistent browser session — `browser` MCP automatically detects `127.0.0.1:8080` and routes traffic through Looper (with CA SPKI pin + QUIC disabled). You can also pass `proxy: "looper"` explicitly (or `proxy: "none"` to bypass):
    ```json
    browser_session({"action": "open", "session": "capture", "proxy": "looper", "url": "https://app.example.com"})
    ```
